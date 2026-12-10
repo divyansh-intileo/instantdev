@@ -6,6 +6,7 @@ import { clearTokens, loadConfig, loadTokens, saveConfig, saveTokens } from "./a
 import { confirmSecretHandling, connectProviderInteractive, printProviderStatus } from "./connect.js";
 import { RollingHistoryManager } from "./context.js";
 import { discoverProviderModels } from "./providers.js";
+import { rollbackPromptCommit } from "./git.js";
 import {
   emitTaskEvent,
   EXIT_MODEL_LIMIT,
@@ -49,6 +50,7 @@ Type any prompt directly to run it on the linked repo (context & memory persist 
   /policy allow <model> Allow a model (or gemini-* / local-*) in org policy
   /tasks                List recent tasks
   /changes <taskId>     Show file changes grouped by prompt
+  /rollback <promptId>  Revert commit for a prompt on the task branch
   /approve <id>         Approve a pending approval request
   /reject <id>          Reject a pending approval request
   /usage [taskId]       Show usage & cost summary
@@ -117,6 +119,7 @@ const SLASH_COMMANDS = [
   "/policy",
   "/tasks",
   "/changes",
+  "/rollback",
   "/approve",
   "/reject",
   "/usage",
@@ -133,6 +136,7 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
   const cfg = await loadConfig();
   let activeModel = opts.model ?? cfg.defaultModel;
   let sessionTaskId: string | undefined;
+  let sessionWorktreeDir: string | undefined;
   let history = new RollingHistoryManager(4);
   let pendingRolloverSavedTokens = 0;
 
@@ -174,6 +178,7 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
               break;
             case "new":
               sessionTaskId = undefined;
+              sessionWorktreeDir = undefined;
               history = new RollingHistoryManager(4);
               pendingRolloverSavedTokens = 0;
               console.log("Started a fresh task session.");
@@ -310,6 +315,23 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
               console.log(JSON.stringify(res, null, 2));
               break;
             }
+            case "rollback": {
+              const promptId = parsed.args[0];
+              if (!promptId || !sessionTaskId) {
+                console.log("Usage: /rollback <promptId> (inside an active task session)");
+                break;
+              }
+              const gitRes = await rollbackPromptCommit(sessionWorktreeDir ?? process.cwd(), promptId);
+              if (!gitRes.ok) {
+                console.error(c.red(`✗ ${gitRes.error}`));
+                break;
+              }
+              await apiRequest(`/v1/tasks/${sessionTaskId}/prompts/${promptId}/rollback`, {
+                method: "POST",
+              });
+              console.log(c.green(`✓ Rolled back prompt ${promptId} (reverted ${gitRes.revertedCommit?.slice(0, 7)})`));
+              break;
+            }
             case "approve":
             case "reject": {
               const approvalId = parsed.args[0];
@@ -370,22 +392,31 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
             spinner = startSpinner(`Thinking (${activeModel})`);
           }
         };
+        const onApprovalPrompt = async (question: string, signal: AbortSignal) => {
+          spinner.stop();
+          const ans = await rl.question(c.yellow(`⚠ ${question}`), { signal }).catch(() => "n");
+          spinner = startSpinner(`Resuming (${activeModel})`);
+          return ans.trim().toLowerCase() === "y" || ans.trim().toLowerCase() === "yes";
+        };
         try {
           res = await runPromptTask({
             cwd: process.cwd(),
             projectId: link.projectId,
             promptText: parsed.text,
             ...(sessionTaskId ? { taskId: sessionTaskId } : {}),
+            ...(sessionWorktreeDir ? { worktreeDir: sessionWorktreeDir } : {}),
             model: activeModel,
             history,
             pendingRolloverSavedTokens,
             maskingMode,
             onStep,
+            onApprovalPrompt,
           });
         } finally {
           spinner.stop();
         }
         if (res.taskId) sessionTaskId = res.taskId;
+        if (res.worktreeDir) sessionWorktreeDir = res.worktreeDir;
         pendingRolloverSavedTokens = 0;
 
         if (res.exitCode === EXIT_MODEL_LIMIT) {

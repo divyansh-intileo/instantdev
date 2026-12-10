@@ -1,255 +1,605 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useParams } from 'react-router'
 import {
+  AlertTriangle,
+  ArchiveRestore,
   ArrowLeft,
-  CheckCircle2,
-  Cpu,
+  ChevronRight,
+  CirclePause,
+  CirclePlay,
   FileCode2,
-  GitBranch,
   Pause,
-  Play,
-  RotateCcw,
-  ShieldAlert,
+  ShieldCheck,
   Square,
-  Zap,
-} from "lucide-react";
-import { Link, useParams } from "react-router-dom";
-import { apiFetch } from "../../lib/api.ts";
-import { useTaskLiveEvents, type TimelineEvent } from "../../lib/ws.ts";
+  Terminal,
+  X,
+} from 'lucide-react'
+import { apiFetch, connectTaskEvents } from '../../lib/api'
+import { Card, EmptyState, PageHeader, SkeletonRows, Status, StatusPill } from '../../components/ui'
 
-function eventIcon(type: string) {
-  if (type === "cache.hit") return <Zap size={14} color="var(--success)" />;
-  if (type === "model.selected" || type === "model.switched") return <Cpu size={14} color="#818cf8" />;
-  if (type === "approval.requested") return <ShieldAlert size={14} color="var(--warn)" />;
-  if (type === "verify.result" || type === "prompt.completed")
-    return <CheckCircle2 size={14} color="var(--success)" />;
-  if (type.startsWith("file.")) return <FileCode2 size={14} color="#38bdf8" />;
-  return <GitBranch size={14} color="var(--muted)" />;
+type TaskEvent = {
+  id: string
+  seq: number
+  type: string
+  actor: { kind: string; id: string }
+  payload: Record<string, unknown>
+  summary?: { text: string; why?: string }
+  at: string
 }
 
+type TaskDetailResponse = {
+  task: {
+    id: string
+    projectId: string
+    title: string
+    status: Status
+    spec?: string
+    branch?: string
+    lastSeq: number
+  }
+  events: TaskEvent[]
+  prompts: Array<{ id: string; seq: number; textMasked: string; modelRef: string; status: string }>
+}
+
+const tabs = ['Live timeline', 'Changes by prompt', 'Plan & work packages', 'Trust & evidence']
+
 export function TaskDetailPage() {
-  const { id } = useParams();
-  const qc = useQueryClient();
-  const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
+  const { id = '' } = useParams()
+  const qc = useQueryClient()
+  const [tab, setTab] = useState(0)
+  const [liveEvents, setLiveEvents] = useState<TaskEvent[]>([])
+  const [selectedEvent, setSelectedEvent] = useState<TaskEvent | null>(null)
+  const [rollbackPromptId, setRollbackPromptId] = useState<string | null>(null)
+  const [rollbackConfirm, setRollbackConfirm] = useState('')
+  const [rollbackError, setRollbackError] = useState('')
+  const [rollbackConflict, setRollbackConflict] = useState(false)
 
   const taskQ = useQuery({
-    queryKey: ["task", id],
-    queryFn: () =>
-      apiFetch<{
-        task: { id: string; title: string; status: string; lastSeq: number };
-        events: TimelineEvent[];
-      }>(`/v1/tasks/${id}`),
+    queryKey: ['task', id],
+    queryFn: () => apiFetch<TaskDetailResponse>(`/v1/tasks/${id}`),
     enabled: Boolean(id),
-  });
+  })
 
   const changesQ = useQuery({
-    queryKey: ["task-changes", id],
+    queryKey: ['task-changes', id],
     queryFn: () =>
       apiFetch<{
         byPrompt: Array<{
-          promptId: string;
-          seq: number;
-          textMasked: string;
-          rolledBackAt: string | null;
-          files: Array<{ path: string; status: string; add: number; del: number }>;
-        }>;
+          promptId: string
+          seq: number
+          textMasked: string
+          rolledBackAt: string | null
+          files: Array<{
+            path: string
+            status: string
+            add: number
+            del: number
+            diffRef?: string | null
+          }>
+        }>
       }>(`/v1/tasks/${id}/changes?groupBy=prompt`),
     enabled: Boolean(id),
-  });
+  })
 
   const usageQ = useQuery({
-    queryKey: ["task-usage", id],
+    queryKey: ['task-usage', id],
     queryFn: () =>
       apiFetch<{ costUsd: number; tokensIn: number; tokensOut: number; savedTokens: number }>(
-        `/v1/usage/tasks/${id}`
+        `/v1/usage/tasks/${id}`,
       ),
     enabled: Boolean(id),
-  });
+  })
 
-  const events = useTaskLiveEvents(id, taskQ.data?.events ?? []);
+  useEffect(() => {
+    if (taskQ.data?.events) {
+      setLiveEvents(taskQ.data.events)
+    }
+  }, [taskQ.data?.events])
+
+  useEffect(() => {
+    if (!id) return
+    const lastSeq = taskQ.data?.task.lastSeq ?? 0
+    const socket = connectTaskEvents(id, lastSeq, (msg) => {
+      const frame = msg as { op?: string; event?: TaskEvent }
+      if (frame.op === 'event' && frame.event) {
+        const incoming = frame.event
+        setLiveEvents((prev) =>
+          prev.some((e) => e.seq === incoming.seq) ? prev : [...prev, incoming],
+        )
+      }
+    })
+    return () => socket.close()
+  }, [id, taskQ.data?.task.lastSeq])
 
   const cmdMutation = useMutation({
-    mutationFn: (type: "pause" | "resume" | "cancel") =>
-      apiFetch(`/v1/tasks/${id}/commands`, { method: "POST", body: { type, payload: {} } }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["task", id] }),
-  });
+    mutationFn: (type: 'pause' | 'resume' | 'cancel') =>
+      apiFetch(`/v1/tasks/${id}/commands`, {
+        method: 'POST',
+        body: JSON.stringify({ type, payload: {} }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['task', id] }),
+  })
 
   const rollbackMutation = useMutation({
-    mutationFn: (promptId: string) =>
-      apiFetch(`/v1/tasks/${id}/prompts/${promptId}/rollback`, { method: "POST" }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["task-changes", id] }),
-  });
+    mutationFn: ({ promptId, force }: { promptId: string; force?: boolean }) =>
+      apiFetch(`/v1/tasks/${id}/prompts/${promptId}/rollback`, {
+        method: 'POST',
+        body: JSON.stringify({ force: Boolean(force) }),
+      }),
+    onSuccess: () => {
+      setRollbackPromptId(null)
+      setRollbackConfirm('')
+      setRollbackError('')
+      setRollbackConflict(false)
+      void qc.invalidateQueries({ queryKey: ['task-changes', id] })
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : 'Rollback failed'
+      setRollbackError(msg)
+      if (msg.toLowerCase().includes('later prompts modified')) {
+        setRollbackConflict(true)
+      }
+    },
+  })
+
+  const task = taskQ.data?.task
+  const tokensUsed = (usageQ.data?.tokensIn ?? 0) + (usageQ.data?.tokensOut ?? 0)
 
   return (
-    <div style={{ display: "grid", gap: 18 }}>
-      <div>
-        <Link to="/" style={{ fontSize: 12, color: "var(--muted)", display: "inline-flex", alignItems: "center", gap: 4 }}>
-          <ArrowLeft size={13} /> Back to Control Plane
-        </Link>
+    <>
+      <a className="back-link" href="/">
+        <ArrowLeft size={14} /> All tasks
+      </a>
+      <PageHeader
+        eyebrow={task?.id ?? id}
+        title={task?.title ?? (taskQ.isPending ? 'Loading task…' : 'Task unavailable')}
+        actions={
+          <div className="task-actions">
+            <button className="secondary" onClick={() => cmdMutation.mutate('pause')}>
+              <Pause size={14} /> Pause
+            </button>
+            <button className="secondary" onClick={() => cmdMutation.mutate('resume')}>
+              <CirclePlay size={14} /> Resume
+            </button>
+            <button className="danger" onClick={() => cmdMutation.mutate('cancel')}>
+              <Square size={13} /> Cancel
+            </button>
+          </div>
+        }
+      />
+      <div className="task-meta">
+        <StatusPill status={task?.status ?? 'paused_offline'} />
+        <span>
+          Cost <strong>{usageQ.data ? `$${usageQ.data.costUsd.toFixed(4)}` : 'Unavailable'}</strong>
+        </span>
+        <span>
+          Tokens used <strong>{usageQ.data ? tokensUsed.toLocaleString() : 'Unavailable'}</strong>
+        </span>
+        <span>
+          Saved{' '}
+          <strong>
+            {usageQ.data ? usageQ.data.savedTokens.toLocaleString() : 'Unavailable'}
+          </strong>
+        </span>
       </div>
 
-      <div
-        className="card"
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 16,
-          flexWrap: "wrap",
-        }}
-      >
-        <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <h2 style={{ margin: 0, fontSize: 18 }}>{taskQ.data?.task.title ?? "Task"}</h2>
-            <span className={`badge ${taskQ.data?.task.status ?? ""}`}>
-              {taskQ.data?.task.status === "running" && <span className="live-dot" />}
-              {taskQ.data?.task.status}
-            </span>
-          </div>
-          <div style={{ marginTop: 8, display: "flex", gap: 16, fontSize: 12, color: "var(--muted)" }}>
-            <span>
-              Cost: <strong style={{ color: "var(--text)" }}>${(usageQ.data?.costUsd ?? 0).toFixed(4)}</strong>
-            </span>
-            <span>
-              Tokens used:{" "}
-              <strong style={{ color: "var(--text)" }}>
-                {((usageQ.data?.tokensIn ?? 0) + (usageQ.data?.tokensOut ?? 0)).toLocaleString()}
-              </strong>
-            </span>
-            <span>
-              Tokens saved:{" "}
-              <strong style={{ color: "#6ee7b7" }}>{(usageQ.data?.savedTokens ?? 0).toLocaleString()}</strong>
-            </span>
+      {(task?.status === 'blocked_model_limit' || (!task && taskQ.isError)) && (
+        <div className="recovery-banner">
+          <AlertTriangle size={19} />
+          <div>
+            <strong>{task ? 'Model limit reached' : 'Task continuity unavailable'}</strong>
+            <p>
+              {task
+                ? 'The active model hit its provider limit. Authorize a policy-approved fallback to continue.'
+                : 'The task service is unreachable; live state and recovery actions cannot be confirmed.'}
+            </p>
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button className="btn secondary sm" onClick={() => cmdMutation.mutate("pause")}>
-            <Pause size={13} /> Pause
-          </button>
-          <button className="btn secondary sm" onClick={() => cmdMutation.mutate("resume")}>
-            <Play size={13} /> Resume
-          </button>
-          <button className="btn danger sm" onClick={() => cmdMutation.mutate("cancel")}>
-            <Square size={13} /> Cancel
-          </button>
+      )}
+
+      {task?.status === 'paused_offline' && (
+        <div className="recovery-banner">
+          <CirclePause size={19} />
+          <div>
+            <strong>Runner is offline</strong>
+            <p>
+              This task is safely paused. It will replay from the last confirmed sequence when the
+              device reconnects.
+            </p>
+          </div>
         </div>
+      )}
+
+      <div className="detail-tabs" role="tablist">
+        {tabs.map((label, index) => (
+          <button
+            role="tab"
+            aria-selected={tab === index}
+            onClick={() => setTab(index)}
+            className={tab === index ? 'active' : ''}
+            key={label}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
-      <div className="card">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-          <h3 style={{ margin: 0, fontSize: 15 }}>Live Activity Timeline</h3>
-          <span className="badge running">
-            <span className="live-dot" /> WebSocket synced ({events.length})
-          </span>
+      {taskQ.isPending ? (
+        <Card>
+          <SkeletonRows count={6} />
+        </Card>
+      ) : (
+        <div className="detail-content">
+          {tab === 0 && (
+            <Timeline
+              events={liveEvents}
+              error={taskQ.isError}
+              onWhy={(ev) => setSelectedEvent(ev)}
+            />
+          )}
+          {tab === 1 && (
+            <Changes
+              byPrompt={changesQ.data?.byPrompt ?? []}
+              onRollback={(pid) => setRollbackPromptId(pid)}
+            />
+          )}
+          {tab === 2 && <Plan spec={task?.spec} />}
+          {tab === 3 && <Trust events={liveEvents} />}
         </div>
-        <div style={{ display: "grid", gap: 8 }}>
-          {events.map((ev) => (
-            <div
-              key={ev.seq}
-              onClick={() => setExpandedSeq(expandedSeq === ev.seq ? null : ev.seq)}
-              style={{
-                padding: "10px 12px",
-                borderLeft: "3px solid var(--accent)",
-                background: "var(--bg-elevated)",
-                borderRadius: 6,
-                cursor: "pointer",
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {eventIcon(ev.type)}
-                  <strong style={{ fontSize: 13 }}>{ev.summary?.text ?? ev.type}</strong>
-                </div>
-                <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                  #{ev.seq} · {new Date(ev.at).toLocaleTimeString()}
-                </span>
-              </div>
-              {ev.summary?.why && (
-                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, paddingLeft: 22 }}>
-                  Why: {ev.summary.why}
-                </div>
-              )}
-              {expandedSeq === ev.seq && (
-                <pre
-                  style={{
-                    marginTop: 8,
-                    marginBottom: 0,
-                    padding: 8,
-                    borderRadius: 6,
-                    background: "var(--bg)",
-                    fontSize: 11,
-                    overflowX: "auto",
-                  }}
+      )}
+
+      {selectedEvent && (
+        <div className="side-drawer">
+          <header>
+            <div>
+              <p className="eyebrow">Routing & event rationale</p>
+              <h2>{selectedEvent.summary?.text ?? selectedEvent.type}</h2>
+            </div>
+            <button onClick={() => setSelectedEvent(null)}>
+              <X size={18} />
+            </button>
+          </header>
+          <div className="drawer-body">
+            <h3>Why this action?</h3>
+            <p>{selectedEvent.summary?.why ?? 'Recorded from task execution stream.'}</p>
+            <h3 style={{ marginTop: 16 }}>Event payload</h3>
+            <pre>{JSON.stringify(selectedEvent.payload, null, 2)}</pre>
+          </div>
+        </div>
+      )}
+
+      {rollbackPromptId && (
+        <div className="modal-backdrop">
+          <div className="confirm-modal">
+            <span className="warning-icon">
+              <ArchiveRestore size={21} />
+            </span>
+            <h2>Rollback this prompt?</h2>
+            <p>
+              This marks the prompt rolled back and prepares an inverse patch on the task branch.
+            </p>
+            <label>
+              Type <code>ROLLBACK</code> to confirm
+              <input
+                placeholder="ROLLBACK"
+                value={rollbackConfirm}
+                onChange={(e) => setRollbackConfirm(e.target.value)}
+              />
+            </label>
+            {rollbackError && <p className="form-error">{rollbackError}</p>}
+            <div className="button-row">
+              <button
+                className="secondary"
+                onClick={() => {
+                  setRollbackPromptId(null)
+                  setRollbackError('')
+                  setRollbackConflict(false)
+                }}
+              >
+                Cancel
+              </button>
+              {rollbackConflict ? (
+                <button
+                  className="danger"
+                  disabled={rollbackMutation.isPending}
+                  onClick={() =>
+                    rollbackMutation.mutate({ promptId: rollbackPromptId, force: true })
+                  }
                 >
-                  {JSON.stringify(ev.payload, null, 2)}
-                </pre>
+                  Force rollback anyway
+                </button>
+              ) : (
+                <button
+                  className="danger"
+                  disabled={rollbackConfirm !== 'ROLLBACK' || rollbackMutation.isPending}
+                  onClick={() => rollbackMutation.mutate({ promptId: rollbackPromptId })}
+                >
+                  Create rollback
+                </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+function Timeline({
+  events,
+  error,
+  onWhy,
+}: {
+  events: TaskEvent[]
+  error: boolean
+  onWhy: (ev: TaskEvent) => void
+}) {
+  return (
+    <Card>
+      <div className="section-heading">
+        <div>
+          <h2>Live timeline</h2>
+          <p>Replaying from the last confirmed sequence</p>
+        </div>
+        <span className="live-label">
+          <i /> Live ({events.length})
+        </span>
+      </div>
+      {events.length ? (
+        <div className="timeline">
+          {events.map((event) => (
+            <div className="timeline-event" key={event.seq}>
+              <span>
+                <Terminal size={15} />
+              </span>
+              <div>
+                <strong>
+                  #{event.seq} · {event.summary?.text ?? event.type}
+                </strong>
+                <p>
+                  {event.summary?.why ?? `${event.actor.kind}:${event.actor.id}`} ·{' '}
+                  {new Date(event.at).toLocaleTimeString()}
+                </p>
+                <button onClick={() => onWhy(event)}>
+                  Why? <ChevronRight size={13} />
+                </button>
+                <details>
+                  <summary>Raw JSON</summary>
+                  <pre>{JSON.stringify(event.payload, null, 2)}</pre>
+                </details>
+              </div>
             </div>
           ))}
         </div>
-      </div>
+      ) : (
+        <EmptyState
+          title={error ? 'Timeline unavailable' : 'Waiting for live events'}
+          detail={
+            error
+              ? 'Task metadata could not be loaded.'
+              : 'No events have been received for this task yet.'
+          }
+        />
+      )}
+    </Card>
+  )
+}
 
-      <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 15 }}>Changes by Prompt</h3>
-        {(changesQ.data?.byPrompt.length ?? 0) === 0 ? (
-          <div style={{ color: "var(--muted)", fontSize: 13 }}>No file changes recorded yet.</div>
-        ) : (
-          <div style={{ display: "grid", gap: 12 }}>
-            {changesQ.data?.byPrompt.map((p) => (
-              <div
-                key={p.promptId}
-                style={{
-                  border: "1px solid var(--border)",
-                  background: "var(--bg-elevated)",
-                  borderRadius: 8,
-                  padding: 14,
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                  <div style={{ fontSize: 13 }}>
-                    <span className="badge" style={{ marginRight: 8 }}>Prompt #{p.seq}</span>
-                    {p.textMasked}
-                  </div>
-                  {p.rolledBackAt ? (
-                    <span className="badge">Rolled back</span>
+function Changes({
+  byPrompt,
+  onRollback,
+}: {
+  byPrompt: Array<{
+    promptId: string
+    seq: number
+    textMasked: string
+    rolledBackAt: string | null
+    files: Array<{
+      path: string
+      status: string
+      add: number
+      del: number
+      diffRef?: string | null
+    }>
+  }>
+  onRollback: (promptId: string) => void
+}) {
+  const [openDiff, setOpenDiff] = useState<string | null>(null)
+
+  return (
+    <Card>
+      <div className="section-heading">
+        <div>
+          <h2>Changes by prompt</h2>
+          <p>Every edit grouped by the instruction that produced it</p>
+        </div>
+      </div>
+      {byPrompt.length === 0 ? (
+        <EmptyState
+          title="No change evidence available"
+          detail="File changes will appear here when prompts modify files in the repository."
+        />
+      ) : (
+        <div className="approval-list">
+          {byPrompt.map((p) => (
+            <article key={p.promptId} style={{ display: 'grid', gap: 10 }}>
+              <div className="approval-main">
+                <span className="risk-icon">
+                  <FileCode2 size={18} />
+                </span>
+                <div style={{ width: '100%' }}>
+                  <span className="badge">Prompt #{p.seq}</span>{' '}
+                  {p.rolledBackAt && <span className="badge">Rolled back</span>}
+                  <h3>{p.textMasked}</h3>
+                  {p.files.length === 0 ? (
+                    <p>No files modified in this prompt.</p>
                   ) : (
-                    <button
-                      className="btn secondary sm"
-                      onClick={() => rollbackMutation.mutate(p.promptId)}
-                    >
-                      <RotateCcw size={12} /> Rollback
-                    </button>
+                    <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+                      {p.files.map((f) => {
+                        const key = `${p.promptId}:${f.path}`
+                        const expanded = openDiff === key
+                        return (
+                          <div
+                            key={f.path}
+                            style={{
+                              border: '1px solid var(--border, #232f45)',
+                              borderRadius: 8,
+                              padding: '8px 10px',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 8,
+                              }}
+                            >
+                              <span>
+                                <code>{f.path}</code>{' '}
+                                <small className="muted">({f.status})</small>{' '}
+                                <span style={{ color: '#22c55e' }}>+{f.add}</span>{' '}
+                                <span style={{ color: '#ef4444' }}>-{f.del}</span>
+                              </span>
+                              <button
+                                className="secondary"
+                                type="button"
+                                onClick={() => setOpenDiff(expanded ? null : key)}
+                              >
+                                {expanded ? 'Hide diff' : 'View diff'}
+                              </button>
+                            </div>
+                            {expanded && (
+                              <div style={{ marginTop: 8 }}>
+                                {f.diffRef ? (
+                                  <pre
+                                    style={{
+                                      margin: 0,
+                                      padding: 10,
+                                      borderRadius: 6,
+                                      overflowX: 'auto',
+                                      fontSize: 12,
+                                      lineHeight: 1.45,
+                                      background: 'rgba(0,0,0,0.28)',
+                                    }}
+                                  >
+                                    {f.diffRef.split('\n').map((line, idx) => {
+                                      const color =
+                                        line.startsWith('+') && !line.startsWith('+++')
+                                          ? '#6ee7b7'
+                                          : line.startsWith('-') && !line.startsWith('---')
+                                            ? '#fca5a5'
+                                            : line.startsWith('@@')
+                                              ? '#93c5fd'
+                                              : 'inherit'
+                                      return (
+                                        <div key={idx} style={{ color }}>
+                                          {line}
+                                        </div>
+                                      )
+                                    })}
+                                  </pre>
+                                ) : (
+                                  <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                                    Diff patch unavailable for this change.
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
                   )}
                 </div>
-                {p.files.length > 0 && (
-                  <div style={{ marginTop: 10, display: "grid", gap: 4 }}>
-                    {p.files.map((f) => (
-                      <div
-                        key={f.path}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          fontSize: 12,
-                          padding: "4px 8px",
-                          background: "var(--bg)",
-                          borderRadius: 4,
-                        }}
-                      >
-                        <code>{f.path}</code>
-                        <span>
-                          <span style={{ color: "var(--muted)", marginRight: 8 }}>{f.status}</span>
-                          <span style={{ color: "#6ee7b7" }}>+{f.add}</span>{" "}
-                          <span style={{ color: "#fca5a5" }}>-{f.del}</span>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
-            ))}
+              {!p.rolledBackAt && (
+                <div className="approval-actions">
+                  <button className="secondary" onClick={() => onRollback(p.promptId)}>
+                    <ArchiveRestore size={14} /> Rollback prompt
+                  </button>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+    </Card>
+  )
+}
+
+function Plan({ spec }: { spec?: string }) {
+  return (
+    <div className="two-column">
+      <Card>
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Task specification</p>
+            <h2>Plan & acceptance</h2>
           </div>
-        )}
-      </div>
+        </div>
+        {spec ? <p>{spec}</p> : <EmptyState title="Specification unavailable" />}
+      </Card>
+      <Card>
+        <h2>Work packages</h2>
+        <EmptyState
+          title="Work packages pending"
+          detail="Structured work package decomposition will appear here (Week 2 of plan)."
+        />
+      </Card>
     </div>
-  );
+  )
+}
+
+function Trust({ events }: { events: TaskEvent[] }) {
+  const filesRead = events.filter((e) => e.type === 'file.read')
+  const filesEdited = events.filter((e) => e.type === 'file.edited')
+  const verifyEvents = events.filter((e) => e.type === 'verify.result')
+
+  return (
+    <div className="trust-grid">
+      <Card>
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Scope</p>
+            <h2>Files read & edited</h2>
+          </div>
+          <FileCode2 size={18} />
+        </div>
+        {filesRead.length === 0 && filesEdited.length === 0 ? (
+          <EmptyState title="File evidence unavailable" />
+        ) : (
+          <ul>
+            {filesRead.map((e) => (
+              <li key={e.seq}>Read: <code>{String(e.payload.path ?? '')}</code></li>
+            ))}
+            {filesEdited.map((e) => (
+              <li key={e.seq}>Edited: <code>{String(e.payload.path ?? '')}</code></li>
+            ))}
+          </ul>
+        )}
+      </Card>
+      <Card>
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Verification</p>
+            <h2>Verification events</h2>
+          </div>
+          <ShieldCheck size={18} />
+        </div>
+        {verifyEvents.length === 0 ? (
+          <EmptyState title="No verification events yet" />
+        ) : (
+          <ul>
+            {verifyEvents.map((e) => (
+              <li key={e.seq}>
+                {e.summary?.text ?? 'Verified'} — {String(e.payload.summary ?? '')}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    </div>
+  )
 }

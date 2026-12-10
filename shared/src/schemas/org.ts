@@ -53,6 +53,29 @@ export const CreateProjectSchema = z
   })
   .strict();
 
+export const TaskCategorySchema = z.enum([
+  "planning",
+  "frontend",
+  "backend",
+  "bug_fix",
+  "security_audit",
+  "docs",
+  "general",
+]);
+
+export type TaskCategory = z.infer<typeof TaskCategorySchema>;
+
+export const TaskRoutingRuleSchema = z
+  .object({
+    taskType: TaskCategorySchema,
+    preferredModel: z.string().min(1),
+    allowCache: z.boolean().default(true),
+    allowLimitFallback: z.boolean().default(true),
+  })
+  .strict();
+
+export type TaskRoutingRule = z.infer<typeof TaskRoutingRuleSchema>;
+
 export const PolicyRulesSchema = z
   .object({
     allowedModels: z.array(z.string()).min(1),
@@ -82,6 +105,7 @@ export const PolicyRulesSchema = z
     maxTokensPerPrompt: z.number().int().positive().default(100_000),
     maxCostUsdPerTask: z.number().positive().default(25),
     allowResponseCache: z.boolean().default(true),
+    taskRoutingRules: z.array(TaskRoutingRuleSchema).default([]),
   })
   .strict();
 

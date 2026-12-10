@@ -37,6 +37,7 @@ export function maskSecrets(input: string, extraPatterns: RegExp[] = []): MaskRe
   let output = input;
 
   const replaceSecret = (match: string): string => {
+    if (match.startsWith("«SECRET_")) return match;
     const existing = valueToToken.get(match);
     if (existing) return existing;
     counter++;

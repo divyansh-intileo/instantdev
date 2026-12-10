@@ -44,6 +44,7 @@ const DEFAULT_POLICY: PolicyRules = {
   maxTokensPerPrompt: 100_000,
   maxCostUsdPerTask: 25,
   allowResponseCache: true,
+  taskRoutingRules: [],
 };
 
 async function resolvePolicy(orgId: string, projectId: string): Promise<{ rules: PolicyRules; version: number }> {
@@ -508,6 +509,7 @@ export function createTasksRouter(redis: RedisLike): Router {
                 status: c.status,
                 add: c.add,
                 del: c.del,
+                diffRef: c.diffRef ?? null,
               })),
           }));
           res.json({ byPrompt: grouped });
@@ -565,14 +567,56 @@ export function createTasksRouter(redis: RedisLike): Router {
     requirePermission("task:control"),
     async (req, res, next) => {
       try {
-        const prompt = await PromptModel.findOneAndUpdate(
-          { _id: req.params.pid, taskId: req.params.id, orgId: req.auth!.orgId },
-          { $set: { rolledBackAt: new Date(), status: "rolled_back" } },
-          { new: true }
-        );
+        const prompt = await PromptModel.findOne({
+          _id: req.params.pid,
+          taskId: req.params.id,
+          orgId: req.auth!.orgId,
+        });
         if (!prompt) {
           throw new AppError(404, ErrorCode.NOT_FOUND, "Prompt not found");
         }
+
+        const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
+        if (!force) {
+          const ownChanges = await FileChangeModel.find({
+            orgId: req.auth!.orgId,
+            taskId: req.params.id,
+            promptId: prompt._id,
+          }).lean();
+          const ownPaths = ownChanges.map((c) => c.path);
+
+          if (ownPaths.length > 0) {
+            const laterPrompts = await PromptModel.find({
+              orgId: req.auth!.orgId,
+              taskId: req.params.id,
+              seq: { $gt: prompt.seq },
+              rolledBackAt: { $exists: false },
+            }).lean();
+            const laterIds = laterPrompts.map((p) => p._id);
+
+            if (laterIds.length > 0) {
+              const conflicts = await FileChangeModel.find({
+                orgId: req.auth!.orgId,
+                taskId: req.params.id,
+                promptId: { $in: laterIds },
+                path: { $in: ownPaths },
+              }).lean();
+              if (conflicts.length > 0) {
+                const conflictingFiles = Array.from(new Set(conflicts.map((c) => c.path)));
+                throw new AppError(
+                  409,
+                  ErrorCode.CONFLICT,
+                  `Later prompts modified ${conflictingFiles.join(", ")}. Confirm force rollback to proceed.`,
+                  { conflictingFiles }
+                );
+              }
+            }
+          }
+        }
+
+        prompt.rolledBackAt = new Date();
+        prompt.status = "rolled_back";
+        await prompt.save();
         res.json({ rolledBack: true, promptId: String(prompt._id) });
       } catch (err) {
         next(err);

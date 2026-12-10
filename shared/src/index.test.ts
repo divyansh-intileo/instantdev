@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   can,
+  classifyPromptTaskType,
   formatEventSummary,
   LoginSchema,
+  PolicyRulesSchema,
   RegisterSchema,
   scopesForRole,
   SubmitPromptSchema,
@@ -68,5 +70,30 @@ describe("@instantdev/shared", () => {
         lastSeq: 120,
       }).success
     ).toBe(true);
+  });
+
+  it("classifies prompt task types deterministically and validates taskRoutingRules", () => {
+    expect(classifyPromptTaskType("audit auth routes for CSRF and SQLi injection").taskType).toBe(
+      "security_audit"
+    );
+    expect(classifyPromptTaskType("create an architecture plan and PRD").taskType).toBe("planning");
+    expect(classifyPromptTaskType("fix the crash bug in OTP verification").taskType).toBe("bug_fix");
+    expect(classifyPromptTaskType("update React dashboard modal CSS layout").taskType).toBe(
+      "frontend"
+    );
+    expect(classifyPromptTaskType("add express API endpoint and mongo schema").taskType).toBe(
+      "backend"
+    );
+    expect(classifyPromptTaskType("explain and summarize the README guide").taskType).toBe("docs");
+    expect(classifyPromptTaskType("hello there").taskType).toBe("general");
+
+    const parsedPolicy = PolicyRulesSchema.safeParse({
+      allowedModels: ["claude-sonnet-4-20250514", "gemini-3.8-flash"],
+      taskRoutingRules: [
+        { taskType: "frontend", preferredModel: "gemini-3.8-flash" },
+        { taskType: "security_audit", preferredModel: "claude-sonnet-4-20250514" },
+      ],
+    });
+    expect(parsedPolicy.success).toBe(true);
   });
 });

@@ -1,155 +1,216 @@
-import { useQuery } from "@tanstack/react-query";
-import { Coins, Cpu, Layers, Zap } from "lucide-react";
-import { apiFetch } from "../../lib/api.ts";
+import { useQuery } from '@tanstack/react-query'
+import { Banknote, Coins, Database, Gauge, Sparkles, Zap } from 'lucide-react'
+import { apiFetch } from '../../lib/api'
+import { Card, EmptyState, PageHeader, Progress, SkeletonRows } from '../../components/ui'
+
+type UsageResponse = {
+  totals: {
+    tokensIn: number
+    tokensOut: number
+    tokensCached: number
+    costUsd: number
+    savedCacheHits: number
+    savedContextPruning: number
+    savedRollover: number
+  }
+  records: Array<{
+    _id: string
+    taskId: string
+    model: string
+    costUsd: number
+    costSource: 'measured' | 'estimated' | 'unavailable'
+    tokens: { in: number; out: number; cached: number }
+    savedTokens?: { cacheHits?: number; contextPruning?: number; rolloverSummaries?: number }
+  }>
+}
+
+type BudgetsResponse = {
+  budgets: Array<{
+    teamId: string
+    teamName: string
+    budget: { tokens: number; usd: number; period: string }
+  }>
+}
 
 export function UsagePage() {
-  const usageQ = useQuery({
-    queryKey: ["usage"],
-    queryFn: () =>
-      apiFetch<{
-        totals: {
-          tokensIn: number;
-          tokensOut: number;
-          tokensCached: number;
-          costUsd: number;
-          savedCacheHits: number;
-          savedContextPruning: number;
-          savedRollover: number;
-        };
-        records: Array<{
-          _id: string;
-          model: string;
-          costUsd: number;
-          costSource: string;
-          tokens: { in: number; out: number; cached: number };
-          savedTokens?: { cacheHits?: number; contextPruning?: number; rolloverSummaries?: number };
-          at: string;
-        }>;
-      }>("/v1/usage"),
-  });
+  const usage = useQuery({
+    queryKey: ['usage'],
+    queryFn: () => apiFetch<UsageResponse>('/v1/usage'),
+  })
+  const budgetsQ = useQuery({
+    queryKey: ['budgets'],
+    queryFn: () => apiFetch<BudgetsResponse>('/v1/budgets'),
+  })
 
-  const t = usageQ.data?.totals;
+  const t = usage.data?.totals
   const totalSaved =
-    (t?.savedCacheHits ?? 0) + (t?.savedContextPruning ?? 0) + (t?.savedRollover ?? 0);
-  const totalUsed = (t?.tokensIn ?? 0) + (t?.tokensOut ?? 0);
-  const pct = (n: number) => (totalSaved > 0 ? Math.round((n / totalSaved) * 100) : 0);
+    (t?.savedCacheHits ?? 0) + (t?.savedContextPruning ?? 0) + (t?.savedRollover ?? 0)
+  const pct = (n: number) => (totalSaved > 0 ? Math.round((n / totalSaved) * 100) : 0)
+  const value = (n?: number) => (n == null ? 'Unavailable' : n.toLocaleString())
 
   return (
-    <div style={{ display: "grid", gap: 18 }}>
-      <div>
-        <h1 style={{ margin: 0, fontSize: 22 }}>Usage & Token Savings</h1>
-        <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>
-          Measured token consumption, declared-price cost, and savings by source.
-        </div>
-      </div>
+    <>
+      <PageHeader
+        eyebrow="Efficiency"
+        title="Usage, cost & savings"
+        description="Understand where tokens go—and where the control plane saves them."
+      />
+      {usage.isPending ? (
+        <Card>
+          <SkeletonRows count={8} />
+        </Card>
+      ) : (
+        <>
+          <div className="usage-kpis">
+            <Metric icon={<Database />} label="Input tokens" value={value(t?.tokensIn)} />
+            <Metric icon={<Sparkles />} label="Output tokens" value={value(t?.tokensOut)} />
+            <Metric icon={<Zap />} label="Cached tokens" value={value(t?.tokensCached)} tone="green" />
+            <Metric
+              icon={<Banknote />}
+              label="Total cost"
+              value={t ? `$${t.costUsd.toFixed(4)}` : 'Unavailable'}
+            />
+            <Metric
+              icon={<Coins />}
+              label="Tokens saved"
+              value={t ? totalSaved.toLocaleString() : 'Unavailable'}
+              tone="green"
+            />
+          </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 14 }}>
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)" }}>
-            <span>Input Tokens</span>
-            <Cpu size={14} color="#818cf8" />
-          </div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 8 }}>
-            {(t?.tokensIn ?? 0).toLocaleString()}
-          </div>
-        </div>
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)" }}>
-            <span>Output Tokens</span>
-            <Layers size={14} color="#38bdf8" />
-          </div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 8 }}>
-            {(t?.tokensOut ?? 0).toLocaleString()}
-          </div>
-        </div>
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)" }}>
-            <span>Total Cost (USD)</span>
-            <Coins size={14} color="var(--warn)" />
-          </div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 8 }}>
-            ${(t?.costUsd ?? 0).toFixed(4)}
-          </div>
-        </div>
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)" }}>
-            <span>Tokens Saved</span>
-            <Zap size={14} color="var(--success)" />
-          </div>
-          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 8, color: "#6ee7b7" }}>
-            {totalSaved.toLocaleString()}
-          </div>
-        </div>
-      </div>
+          <div className="usage-layout">
+            <Card>
+              <div className="section-heading">
+                <div>
+                  <p className="eyebrow">Token efficiency</p>
+                  <h2>Tokens saved</h2>
+                </div>
+                <Coins size={19} />
+              </div>
+              {usage.isError ? (
+                <EmptyState title="Savings telemetry unavailable" />
+              ) : (
+                <div className="savings-list">
+                  <Saving
+                    label="Cache hits"
+                    tokens={t?.savedCacheHits ?? 0}
+                    percent={pct(t?.savedCacheHits ?? 0)}
+                  />
+                  <Saving
+                    label="Context pruning"
+                    tokens={t?.savedContextPruning ?? 0}
+                    percent={pct(t?.savedContextPruning ?? 0)}
+                  />
+                  <Saving
+                    label="Rollover summaries"
+                    tokens={t?.savedRollover ?? 0}
+                    percent={pct(t?.savedRollover ?? 0)}
+                  />
+                </div>
+              )}
+            </Card>
 
-      <div className="card" style={{ display: "grid", gap: 14 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h3 style={{ margin: 0, fontSize: 15 }}>Tokens Saved Breakdown</h3>
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>
-            {totalUsed + totalSaved > 0
-              ? `${Math.round((totalSaved / (totalUsed + totalSaved)) * 100)}% reduction`
-              : "0% reduction"}
-          </span>
-        </div>
+            <Card>
+              <div className="section-heading">
+                <div>
+                  <p className="eyebrow">Guardrails</p>
+                  <h2>Team budgets</h2>
+                </div>
+                <Gauge size={19} />
+              </div>
+              {budgetsQ.data?.budgets.length ? (
+                <div className="budget-list">
+                  {budgetsQ.data.budgets.map((b) => {
+                    const spent = t?.costUsd ?? 0
+                    const limit = b.budget?.usd || 100
+                    return (
+                      <div key={b.teamId}>
+                        <span>
+                          <strong>{b.teamName}</strong>
+                          <small>
+                            ${spent.toFixed(2)} of ${limit} ({b.budget?.period ?? 'monthly'})
+                          </small>
+                        </span>
+                        <Progress value={Math.min(100, (spent / limit) * 100)} />
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <EmptyState title="Budget telemetry unavailable" />
+              )}
+            </Card>
+          </div>
 
-        {[
-          { label: "Response Cache Hits", value: t?.savedCacheHits ?? 0 },
-          { label: "Context Pruning (Rolling History)", value: t?.savedContextPruning ?? 0 },
-          { label: "Rollover Summaries (Continuation Packs)", value: t?.savedRollover ?? 0 },
-        ].map((row) => (
-          <div key={row.label} style={{ display: "grid", gap: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-              <span>{row.label}</span>
-              <span style={{ color: "#6ee7b7", fontWeight: 600 }}>
-                {row.value.toLocaleString()} ({pct(row.value)}%)
-              </span>
+          <Card>
+            <div className="section-heading">
+              <div>
+                <h2>Recent prompt usage</h2>
+                <p>Measurement quality is shown explicitly for every record.</p>
+              </div>
             </div>
-            <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${pct(row.value)}%` }} />
-            </div>
-          </div>
-        ))}
-      </div>
+            {usage.data?.records.length ? (
+              <div className="data-table">
+                <div className="table-head">
+                  <span>Task</span>
+                  <span>Model</span>
+                  <span>Tokens</span>
+                  <span>Cost</span>
+                  <span>Quality</span>
+                </div>
+                {usage.data.records.map((r) => (
+                  <div className="table-row" key={r._id}>
+                    <code>{String(r.taskId).slice(-8)}</code>
+                    <code>{r.model}</code>
+                    <span>{((r.tokens?.in ?? 0) + (r.tokens?.out ?? 0)).toLocaleString()}</span>
+                    <span>${(r.costUsd ?? 0).toFixed(5)}</span>
+                    <span className={`quality quality--${r.costSource}`}>{r.costSource}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                title="Prompt usage unavailable"
+                detail="No measured, estimated, or unavailable records were returned."
+              />
+            )}
+          </Card>
+        </>
+      )}
+    </>
+  )
+}
 
-      <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 15 }}>Recent Prompt Usage</h3>
-        <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-            <thead>
-              <tr style={{ textAlign: "left", color: "var(--muted)", borderBottom: "1px solid var(--border)" }}>
-                <th style={{ padding: "8px 6px" }}>Model</th>
-                <th style={{ padding: "8px 6px" }}>In / Out</th>
-                <th style={{ padding: "8px 6px" }}>Saved</th>
-                <th style={{ padding: "8px 6px" }}>Cost</th>
-                <th style={{ padding: "8px 6px" }}>Time</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(usageQ.data?.records ?? []).slice(0, 20).map((r) => {
-                const s =
-                  (r.savedTokens?.cacheHits ?? 0) +
-                  (r.savedTokens?.contextPruning ?? 0) +
-                  (r.savedTokens?.rolloverSummaries ?? 0);
-                return (
-                  <tr key={r._id} style={{ borderBottom: "1px solid var(--border)" }}>
-                    <td style={{ padding: "8px 6px" }}>
-                      <code>{r.model}</code>
-                    </td>
-                    <td style={{ padding: "8px 6px" }}>
-                      {r.tokens.in} / {r.tokens.out}
-                    </td>
-                    <td style={{ padding: "8px 6px", color: "#6ee7b7" }}>{s}</td>
-                    <td style={{ padding: "8px 6px" }}>${(r.costUsd ?? 0).toFixed(5)}</td>
-                    <td style={{ padding: "8px 6px", color: "var(--muted)" }}>
-                      {new Date(r.at).toLocaleString()}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+function Metric({
+  icon,
+  label,
+  value,
+  tone = '',
+}: {
+  icon: React.ReactNode
+  label: string
+  value: string
+  tone?: string
+}) {
+  return (
+    <Card className="usage-metric">
+      <span className={tone}>{icon}</span>
+      <small>{label}</small>
+      <strong className={value === 'Unavailable' ? 'unavailable-value' : ''}>{value}</strong>
+    </Card>
+  )
+}
+
+function Saving({ label, tokens, percent }: { label: string; tokens: number; percent: number }) {
+  return (
+    <div>
+      <span>
+        <strong>{label}</strong>
+        <b>
+          {tokens.toLocaleString()} ({percent}%)
+        </b>
+      </span>
+      <Progress value={percent} tone="green" />
     </div>
-  );
+  )
 }

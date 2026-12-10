@@ -1,342 +1,539 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, Laptop, Shield, Trash2, UserPlus, Users } from "lucide-react";
-import { apiFetch } from "../../lib/api.ts";
+import { useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Download,
+  KeyRound,
+  Laptop,
+  ListFilter,
+  Plus,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Users,
+} from 'lucide-react'
+import { Link } from 'react-router'
+import { apiFetch } from '../../lib/api'
+import { Card, EmptyState, PageHeader, SkeletonRows } from '../../components/ui'
 
-type Tab = "devices" | "team" | "policies" | "audit";
+const tabs = [
+  { label: 'Devices', icon: Laptop },
+  { label: 'Projects & teams', icon: ListFilter },
+  { label: 'Team & RBAC', icon: Users },
+  { label: 'Policies & routing', icon: SlidersHorizontal },
+  { label: 'MFA setup', icon: KeyRound },
+  { label: 'Audit log', icon: ShieldCheck },
+]
 
 export function SettingsPage() {
-  const qc = useQueryClient();
-  const [tab, setTab] = useState<Tab>("devices");
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState("developer");
-  const [inviteMsg, setInviteMsg] = useState<string | null>(null);
-  const [newModel, setNewModel] = useState("");
+  const [tab, setTab] = useState(0)
+  return (
+    <>
+      <PageHeader
+        eyebrow="Administration"
+        title="Settings"
+        description="Manage access, guardrails, routing, and workspace security."
+      />
+      <div className="settings-layout">
+        <nav className="settings-nav">
+          {tabs.map((item, index) => (
+            <button
+              className={tab === index ? 'active' : ''}
+              onClick={() => setTab(index)}
+              key={item.label}
+            >
+              <item.icon size={16} /> {item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="settings-content">
+          {tab === 0 && <Devices />}
+          {tab === 1 && <Projects />}
+          {tab === 2 && <Team />}
+          {tab === 3 && <Routing />}
+          {tab === 4 && <Mfa />}
+          {tab === 5 && <Audit />}
+        </div>
+      </div>
+    </>
+  )
+}
+
+function Devices() {
+  const qc = useQueryClient()
+  const devices = useQuery({
+    queryKey: ['devices'],
+    queryFn: () =>
+      apiFetch<{
+        devices: {
+          id: string
+          name: string
+          os?: string
+          lastSeenAt?: string
+          revokedAt?: string | null
+        }[]
+      }>('/v1/devices'),
+  })
+
+  const revoke = useMutation({
+    mutationFn: (id: string) => apiFetch(`/v1/devices/${id}`, { method: 'DELETE' }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['devices'] }),
+  })
+
+  return (
+    <Card>
+      <div className="section-heading settings-heading">
+        <div>
+          <h2>Authorized devices</h2>
+          <p>CLI sessions with access to this workspace.</p>
+        </div>
+        <Link className="primary" to="/device">
+          <Plus size={14} /> Approve device
+        </Link>
+      </div>
+      {devices.isPending ? (
+        <SkeletonRows />
+      ) : devices.data?.devices.length ? (
+        <div className="device-list">
+          {devices.data.devices.map((device) => (
+            <div key={device.id}>
+              <span className="device-type">
+                <Laptop size={18} />
+              </span>
+              <span>
+                <strong>{device.name}</strong>
+                <small>
+                  {device.os ?? 'OS unavailable'} ·{' '}
+                  {device.lastSeenAt
+                    ? new Date(device.lastSeenAt).toLocaleString()
+                    : 'Last seen unavailable'}
+                </small>
+              </span>
+              {device.revokedAt ? (
+                <span className="badge">Revoked</span>
+              ) : (
+                <button
+                  className="danger-text"
+                  disabled={revoke.isPending}
+                  onClick={() => revoke.mutate(device.id)}
+                >
+                  Revoke
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <EmptyState
+          title="No authorized devices"
+          detail="Run 'instantdev login' in your terminal to link a device."
+        />
+      )}
+    </Card>
+  )
+}
+
+function Projects() {
+  const qc = useQueryClient()
+  const [name, setName] = useState('')
+  const teamsQ = useQuery({
+    queryKey: ['teams'],
+    queryFn: () => apiFetch<{ teams: { id: string; name: string }[] }>('/v1/teams'),
+  })
+  const projectsQ = useQuery({
+    queryKey: ['projects'],
+    queryFn: () =>
+      apiFetch<{ projects: { id: string; name: string; teamId: string }[] }>('/v1/projects'),
+  })
+
+  const createProject = useMutation({
+    mutationFn: () =>
+      apiFetch('/v1/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          teamId: teamsQ.data?.teams[0]?.id,
+        }),
+      }),
+    onSuccess: () => {
+      setName('')
+      void qc.invalidateQueries({ queryKey: ['projects'] })
+    },
+  })
+
+  return (
+    <Card>
+      <div className="section-heading settings-heading">
+        <div>
+          <h2>Projects & teams</h2>
+          <p>Organize repositories and apply separate spend guardrails.</p>
+        </div>
+      </div>
+      <div className="invite-inline">
+        <input
+          placeholder="New project name…"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+        />
+        <button
+          className="primary"
+          disabled={!name.trim() || !teamsQ.data?.teams[0]?.id || createProject.isPending}
+          onClick={() => createProject.mutate()}
+        >
+          <Plus size={14} /> New project
+        </button>
+      </div>
+      {projectsQ.isPending ? (
+        <SkeletonRows />
+      ) : projectsQ.data?.projects.length ? (
+        <div className="device-list">
+          {projectsQ.data.projects.map((p) => (
+            <div key={p.id}>
+              <span>
+                <strong>{p.name}</strong>
+                <small>
+                  <code>{p.id}</code>
+                </small>
+              </span>
+              <span className="badge">Active</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <EmptyState title="No projects yet" detail="Create your first project above." />
+      )}
+    </Card>
+  )
+}
+
+function Team() {
+  const qc = useQueryClient()
+  const [email, setEmail] = useState('')
+  const [role, setRole] = useState('developer')
+  const [inviteMsg, setInviteMsg] = useState('')
 
   const meQ = useQuery({
-    queryKey: ["me"],
-    queryFn: () => apiFetch<{ org: { id: string; name: string } }>("/v1/auth/me"),
-  });
-
-  const devicesQ = useQuery({
-    queryKey: ["devices"],
-    queryFn: () =>
-      apiFetch<{
-        devices: Array<{
-          id: string;
-          name: string;
-          os: string;
-          lastSeenAt: string;
-          revokedAt: string | null;
-        }>;
-      }>("/v1/devices"),
-  });
-
+    queryKey: ['me'],
+    queryFn: () => apiFetch<{ org: { id: string } }>('/v1/auth/me'),
+  })
   const membersQ = useQuery({
-    queryKey: ["memberships"],
+    queryKey: ['memberships'],
     queryFn: () =>
       apiFetch<{
-        memberships: Array<{ id: string; email?: string; name?: string; role: string }>;
-      }>("/v1/memberships"),
-    enabled: tab === "team",
-  });
+        memberships: { id: string; email?: string; name?: string; role: string }[]
+      }>('/v1/memberships'),
+  })
+
+  const invite = useMutation({
+    mutationFn: () =>
+      apiFetch<{ token: string }>(`/v1/orgs/${meQ.data?.org?.id}/invites`, {
+        method: 'POST',
+        body: JSON.stringify({ email, role, teamIds: [] }),
+      }),
+    onSuccess: (res) => {
+      setEmail('')
+      setInviteMsg(`Invite created! Token: ${res.token}`)
+    },
+  })
+
+  const updateRole = useMutation({
+    mutationFn: ({ id, nextRole }: { id: string; nextRole: string }) =>
+      apiFetch(`/v1/memberships/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role: nextRole }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['memberships'] }),
+  })
+
+  return (
+    <Card>
+      <div className="section-heading settings-heading">
+        <div>
+          <h2>Team & role access</h2>
+          <p>Invite teammates and assign the least privilege they need.</p>
+        </div>
+      </div>
+      <div className="invite-inline">
+        <input
+          placeholder="teammate@company.com"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+        />
+        <select value={role} onChange={(e) => setRole(e.target.value)}>
+          <option value="developer">developer</option>
+          <option value="team_lead">team_lead</option>
+          <option value="admin">admin</option>
+          <option value="auditor">auditor</option>
+          <option value="viewer">viewer</option>
+        </select>
+        <button
+          className="primary"
+          disabled={!email.trim() || !meQ.data?.org?.id || invite.isPending}
+          onClick={() => invite.mutate()}
+        >
+          Send invite
+        </button>
+      </div>
+      {inviteMsg && <p className="muted" style={{ marginBottom: 12 }}>{inviteMsg}</p>}
+      {membersQ.isPending ? (
+        <SkeletonRows />
+      ) : membersQ.data?.memberships.length ? (
+        <div className="device-list">
+          {membersQ.data.memberships.map((m) => (
+            <div key={m.id}>
+              <span>
+                <strong>{m.name ?? m.email}</strong>
+                <small>{m.email}</small>
+              </span>
+              <select
+                value={m.role}
+                onChange={(e) => updateRole.mutate({ id: m.id, nextRole: e.target.value })}
+              >
+                {['owner', 'admin', 'team_lead', 'developer', 'auditor', 'viewer'].map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <EmptyState title="Member directory unavailable" />
+      )}
+    </Card>
+  )
+}
+
+function Routing() {
+  const qc = useQueryClient()
+  const [newModel, setNewModel] = useState('')
 
   const policiesQ = useQuery({
-    queryKey: ["policies"],
+    queryKey: ['policies'],
     queryFn: () =>
       apiFetch<{
         policies: Array<{
-          _id: string;
-          scope: string;
-          version: number;
+          version: number
           rules: {
-            allowedModels: string[];
-            maxTokensPerPrompt: number;
-            maxCostUsdPerTask: number;
-            allowResponseCache: boolean;
-          };
-        }>;
-      }>("/v1/policies"),
-    enabled: tab === "policies",
-  });
+            allowedModels: string[]
+            maxTokensPerPrompt: number
+            maxCostUsdPerTask: number
+            allowResponseCache: boolean
+          }
+        }>
+      }>('/v1/policies'),
+  })
 
+  const savePolicy = useMutation({
+    mutationFn: (rules: Record<string, unknown>) =>
+      apiFetch('/v1/policies', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'org', rules }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['policies'] }),
+  })
+
+  const latest = policiesQ.data?.policies[0]
+
+  return (
+    <Card>
+      <div className="section-heading settings-heading">
+        <div>
+          <h2>Policies & allowed models</h2>
+          <p>
+            Control which models and wildcards (e.g. <code>gemini-*</code>) are allowed in your org.
+          </p>
+        </div>
+      </div>
+      {latest ? (
+        <>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+            {latest.rules.allowedModels.map((m) => (
+              <span className="badge" key={m}>
+                <code>{m}</code>
+              </span>
+            ))}
+          </div>
+          <div className="invite-inline">
+            <input
+              placeholder="Add model ID or wildcard (e.g. gemini-*)"
+              value={newModel}
+              onChange={(e) => setNewModel(e.target.value)}
+            />
+            <button
+              className="primary"
+              disabled={!newModel.trim() || savePolicy.isPending}
+              onClick={() => {
+                savePolicy.mutate({
+                  ...latest.rules,
+                  allowedModels: Array.from(
+                    new Set([...latest.rules.allowedModels, newModel.trim()]),
+                  ),
+                })
+                setNewModel('')
+              }}
+            >
+              <Plus size={14} /> Allow model
+            </button>
+          </div>
+        </>
+      ) : (
+        <EmptyState title="Policies unavailable" />
+      )}
+      <div className="policy-note">
+        <ShieldCheck size={17} />
+        <span>
+          <strong>Deny by default</strong>Tasks pause when no approved model or policy matches.
+        </span>
+      </div>
+    </Card>
+  )
+}
+
+function Mfa() {
+  const [setupData, setSetupData] = useState<{ secret: string; uri: string } | null>(null)
+  const [code, setCode] = useState('')
+  const [status, setStatus] = useState('')
+  const [error, setError] = useState('')
+
+  const startSetup = async () => {
+    setError('')
+    try {
+      const res = await apiFetch<{ secret: string; uri: string }>('/v1/auth/mfa/setup', {
+        method: 'POST',
+      })
+      setSetupData(res)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start MFA setup')
+    }
+  }
+
+  const enableMfa = async () => {
+    setError('')
+    try {
+      await apiFetch('/v1/auth/mfa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.trim() }),
+      })
+      setStatus('TOTP two-factor authentication is now enabled.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid TOTP code')
+    }
+  }
+
+  return (
+    <Card>
+      <div className="section-heading settings-heading">
+        <div>
+          <h2>Multi-factor authentication</h2>
+          <p>Require a time-based one-time password when signing in.</p>
+        </div>
+      </div>
+      <div className="mfa-setup">
+        <div className="qr-placeholder">
+          <KeyRound size={31} />
+          <span>{setupData ? `Secret: ${setupData.secret}` : 'Secret available after setup'}</span>
+        </div>
+        <div>
+          <h3>Protect your account with TOTP</h3>
+          <ol>
+            <li>Click Begin MFA setup</li>
+            <li>Add the generated secret/URI in your authenticator app</li>
+            <li>Enter the six-digit code to verify</li>
+          </ol>
+          {!setupData ? (
+            <button className="primary" onClick={() => void startSetup()}>
+              Begin MFA setup
+            </button>
+          ) : (
+            <div className="invite-inline">
+              <input
+                placeholder="000000"
+                maxLength={6}
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+              />
+              <button className="primary" onClick={() => void enableMfa()}>
+                Enable MFA
+              </button>
+            </div>
+          )}
+          {status && <p style={{ marginTop: 8 }}>{status}</p>}
+          {error && <p className="form-error">{error}</p>}
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function Audit() {
+  const [search, setSearch] = useState('')
   const auditQ = useQuery({
-    queryKey: ["audit"],
+    queryKey: ['audit'],
     queryFn: () =>
       apiFetch<{
         logs: Array<{
-          _id: string;
-          actor: string;
-          action: string;
-          resource: string;
-          outcome: string;
-          at: string;
-        }>;
-      }>("/v1/audit"),
-    enabled: tab === "audit",
-  });
+          _id: string
+          actor: string
+          action: string
+          resource: string
+          outcome: string
+          at: string
+        }>
+      }>('/v1/audit'),
+  })
 
-  const revokeMutation = useMutation({
-    mutationFn: (id: string) => apiFetch(`/v1/devices/${id}`, { method: "DELETE" }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["devices"] }),
-  });
-
-  const roleMutation = useMutation({
-    mutationFn: ({ id, role }: { id: string; role: string }) =>
-      apiFetch(`/v1/memberships/${id}`, { method: "PATCH", body: { role } }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["memberships"] }),
-  });
-
-  const policyMutation = useMutation({
-    mutationFn: (rules: Record<string, unknown>) =>
-      apiFetch("/v1/policies", { method: "PUT", body: { scope: "org", rules } }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["policies"] }),
-  });
-
-  async function sendInvite() {
-    if (!inviteEmail || !meQ.data?.org?.id) return;
-    setInviteMsg(null);
-    const res = await apiFetch<{ token: string }>(`/v1/orgs/${meQ.data.org.id}/invites`, {
-      method: "POST",
-      body: { email: inviteEmail, role: inviteRole, teamIds: [] },
-    });
-    setInviteEmail("");
-    setInviteMsg(`Invite created! Token: ${res.token}`);
-  }
-
-  const latestPolicy = policiesQ.data?.policies[0];
+  const filtered = (auditQ.data?.logs ?? []).filter(
+    (l) =>
+      l.action.toLowerCase().includes(search.toLowerCase()) ||
+      l.resource.toLowerCase().includes(search.toLowerCase()) ||
+      l.actor.toLowerCase().includes(search.toLowerCase()),
+  )
 
   return (
-    <div style={{ display: "grid", gap: 18 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+    <Card>
+      <div className="section-heading">
         <div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>Admin & Settings</h1>
-          <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>
-            Manage CLI devices, team RBAC roles, model policies, and audit logs.
-          </div>
+          <h2>Audit log</h2>
+          <p>Immutable history of human and agent actions.</p>
         </div>
-        <div style={{ display: "flex", gap: 6 }}>
-          {(
-            [
-              ["devices", "Devices"],
-              ["team", "Team & RBAC"],
-              ["policies", "Policies"],
-              ["audit", "Audit Log"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              className={`btn sm ${tab === key ? "" : "secondary"}`}
-              onClick={() => setTab(key)}
-            >
-              {label}
-            </button>
+        <a className="secondary" href="/v1/audit/export" download="audit.ndjson">
+          <Download size={14} /> Export NDJSON
+        </a>
+      </div>
+      <label className="search-field">
+        <Search size={15} />
+        <input
+          placeholder="Search actor, action, or resource…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </label>
+      {auditQ.isPending ? (
+        <SkeletonRows />
+      ) : filtered.length ? (
+        <div className="data-table" style={{ marginTop: 12 }}>
+          <div className="table-head">
+            <span>Action</span>
+            <span>Resource</span>
+            <span>Outcome</span>
+            <span>Time</span>
+          </div>
+          {filtered.map((l) => (
+            <div className="table-row" key={l._id}>
+              <code>{l.action}</code>
+              <code>{l.resource}</code>
+              <span className="badge">{l.outcome}</span>
+              <span>{new Date(l.at).toLocaleString()}</span>
+            </div>
           ))}
         </div>
-      </div>
-
-      {tab === "devices" && (
-        <div className="card">
-          <h3 style={{ marginTop: 0, fontSize: 15 }}>Connected CLI Devices</h3>
-          <div style={{ display: "grid", gap: 10 }}>
-            {(devicesQ.data?.devices ?? []).length === 0 ? (
-              <div style={{ color: "var(--muted)", fontSize: 13 }}>No devices authorized yet.</div>
-            ) : (
-              devicesQ.data?.devices.map((d) => (
-                <div
-                  key={d.id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    border: "1px solid var(--border)",
-                    background: "var(--bg-elevated)",
-                    padding: 12,
-                    borderRadius: 8,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <Laptop size={16} color="#818cf8" />
-                    <div>
-                      <div style={{ fontWeight: 500, fontSize: 14 }}>
-                        {d.name} <span className="badge">{d.os}</span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                        Last seen: {new Date(d.lastSeenAt).toLocaleString()}
-                      </div>
-                    </div>
-                  </div>
-                  {d.revokedAt ? (
-                    <span className="badge revoked">Revoked</span>
-                  ) : (
-                    <button className="btn danger sm" onClick={() => revokeMutation.mutate(d.id)}>
-                      <Trash2 size={13} /> Revoke
-                    </button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
+      ) : (
+        <EmptyState
+          title="No audit records"
+          detail="Audit records appear as users and agents perform actions."
+        />
       )}
-
-      {tab === "team" && (
-        <div style={{ display: "grid", gap: 14 }}>
-          <div className="card">
-            <h3 style={{ marginTop: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 8 }}>
-              <UserPlus size={15} /> Invite Teammate
-            </h3>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <input
-                className="input"
-                placeholder="teammate@company.com"
-                value={inviteEmail}
-                onChange={(e) => setInviteEmail(e.target.value)}
-                style={{ flex: 1, minWidth: 220 }}
-              />
-              <select
-                className="select"
-                value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value)}
-                style={{ width: 150 }}
-              >
-                <option value="admin">admin</option>
-                <option value="team_lead">team_lead</option>
-                <option value="developer">developer</option>
-                <option value="auditor">auditor</option>
-                <option value="viewer">viewer</option>
-              </select>
-              <button className="btn" onClick={() => void sendInvite()}>
-                Send Invite
-              </button>
-            </div>
-            {inviteMsg && (
-              <div style={{ marginTop: 8, fontSize: 12, color: "#6ee7b7" }}>{inviteMsg}</div>
-            )}
-          </div>
-
-          <div className="card">
-            <h3 style={{ marginTop: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 8 }}>
-              <Users size={15} /> Members & RBAC Roles
-            </h3>
-            <div style={{ display: "grid", gap: 8 }}>
-              {membersQ.data?.memberships.map((m) => (
-                <div
-                  key={m.id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    padding: 10,
-                    border: "1px solid var(--border)",
-                    borderRadius: 8,
-                    background: "var(--bg-elevated)",
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 500, fontSize: 13 }}>{m.name ?? m.email}</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)" }}>{m.email}</div>
-                  </div>
-                  <select
-                    className="select"
-                    value={m.role}
-                    onChange={(e) => roleMutation.mutate({ id: m.id, role: e.target.value })}
-                    style={{ width: 140 }}
-                  >
-                    {["owner", "admin", "team_lead", "developer", "auditor", "viewer"].map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === "policies" && latestPolicy && (
-        <div className="card" style={{ display: "grid", gap: 14 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h3 style={{ margin: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 8 }}>
-              <Shield size={15} color="#818cf8" /> Organization Policy (v{latestPolicy.version})
-            </h3>
-            <span className="badge active">
-              Response Cache: {latestPolicy.rules.allowResponseCache ? "Enabled" : "Disabled"}
-            </span>
-          </div>
-
-          <div>
-            <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>Allowed Models</div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
-              {latestPolicy.rules.allowedModels.map((m) => (
-                <span key={m} className="badge">
-                  <code>{m}</code>
-                </span>
-              ))}
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                className="input"
-                placeholder="Add model or wildcard (e.g. gemini-*)"
-                value={newModel}
-                onChange={(e) => setNewModel(e.target.value)}
-                style={{ maxWidth: 320 }}
-              />
-              <button
-                className="btn sm"
-                onClick={() => {
-                  if (!newModel.trim()) return;
-                  policyMutation.mutate({
-                    ...latestPolicy.rules,
-                    allowedModels: Array.from(
-                      new Set([...latestPolicy.rules.allowedModels, newModel.trim()])
-                    ),
-                  });
-                  setNewModel("");
-                }}
-              >
-                Allow Model
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === "audit" && (
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <h3 style={{ margin: 0, fontSize: 15 }}>Audit Log</h3>
-            <a className="btn secondary sm" href="/v1/audit/export" download="audit.ndjson">
-              <Download size={13} /> Export NDJSON
-            </a>
-          </div>
-          <div style={{ display: "grid", gap: 6 }}>
-            {(auditQ.data?.logs ?? []).map((log) => (
-              <div
-                key={log._id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  fontSize: 12,
-                  padding: "8px 10px",
-                  background: "var(--bg-elevated)",
-                  borderRadius: 6,
-                }}
-              >
-                <span>
-                  <code>{log.action}</code> · {log.resource}
-                </span>
-                <span style={{ color: "var(--muted)" }}>
-                  <span className="badge" style={{ marginRight: 8 }}>{log.outcome}</span>
-                  {new Date(log.at).toLocaleString()}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
+    </Card>
+  )
 }

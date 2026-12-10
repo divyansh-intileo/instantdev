@@ -3,12 +3,26 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ExecutionContract } from "@instantdev/shared";
 import { apiRequest } from "./api.js";
+import { classifyRisk, waitForApprovalDecision } from "./approvals.js";
+import { getInstantDevHome } from "./auth.js";
 import { computeCacheKey, getLocalCache, setLocalCache } from "./cache.js";
 import { buildContextManifest, collectWorkspaceContext, type RollingHistoryManager } from "./context.js";
-import { diffStatsSince, getTreeHash } from "./git.js";
+import { parseAgentActions, STRUCTURED_ACTION_INSTRUCTION } from "./edits.js";
+import {
+  commitWithPromptTrailer,
+  createTaskWorktree,
+  diffPatchByFile,
+  diffStatsSince,
+  getHeadCommit,
+  getTreeHash,
+  isGitRepo,
+  isWorkingTreeDirty,
+} from "./git.js";
+import { applyStructuredEdits } from "./guardrails.js";
 import { maskSecrets, removeSecrets, unmaskSecrets } from "./masking.js";
 import { enqueueOutbox } from "./outbox.js";
 import { ModelLimitError, selectProviderAdapter, type ProviderAdapter } from "./providers.js";
+import { detectVerificationCommand, runVerification } from "./verifier.js";
 
 export const EXIT_OK = 0;
 export const EXIT_GENERIC = 1;
@@ -80,6 +94,7 @@ export async function runPromptTask(params: {
   projectId: string;
   promptText: string;
   taskId?: string;
+  worktreeDir?: string;
   model?: string;
   noCache?: boolean;
   contextFiles?: string[];
@@ -93,9 +108,12 @@ export async function runPromptTask(params: {
     message: string;
     detail?: string;
   }) => void;
+  onApprovalPrompt?: (question: string, signal: AbortSignal) => Promise<boolean>;
 }): Promise<{
   exitCode: number;
   taskId?: string;
+  worktreeDir?: string;
+  branch?: string;
   promptId?: string;
   responseText?: string;
   errorMessage?: string;
@@ -176,7 +194,23 @@ export async function runPromptTask(params: {
   }
 
   let taskId = params.taskId;
+  let activeWorktreeDir = params.worktreeDir;
+  let activeBranch: string | undefined;
+  const inGitRepo = await isGitRepo(params.cwd);
+
   if (!taskId) {
+    let baseCommit: string | undefined;
+    if (inGitRepo) {
+      if (await isWorkingTreeDirty(params.cwd)) {
+        params.onStep?.({
+          kind: "warn",
+          message: "Dirty working tree detected",
+          detail: "Isolating task in a clean worktree from HEAD",
+        });
+      }
+      baseCommit = await getHeadCommit(params.cwd);
+    }
+
     try {
       const created = await apiRequest<{ id: string }>("/v1/tasks", {
         method: "POST",
@@ -184,9 +218,24 @@ export async function runPromptTask(params: {
           projectId: params.projectId,
           title: masked.slice(0, 120),
           spec: masked,
+          ...(baseCommit ? { baseCommit } : {}),
         },
       });
       taskId = created.id;
+
+      if (inGitRepo && !activeWorktreeDir) {
+        const wtPath = path.join(getInstantDevHome(), "worktrees", taskId);
+        const wt = await createTaskWorktree(params.cwd, taskId, masked, wtPath).catch(() => null);
+        if (wt) {
+          activeWorktreeDir = wt.worktreeDir;
+          activeBranch = wt.branch;
+          params.onStep?.({
+            kind: "info",
+            message: "Worktree ready",
+            detail: wt.branch,
+          });
+        }
+      }
     } catch (err) {
       await enqueueOutbox({
         taskId: "offline",
@@ -202,6 +251,8 @@ export async function runPromptTask(params: {
       throw err;
     }
   }
+
+  const workDir = activeWorktreeDir ?? params.cwd;
 
   const contract = await apiRequest<ExecutionContract>(`/v1/tasks/${taskId}/prompts`, {
     method: "POST",
@@ -285,7 +336,11 @@ export async function runPromptTask(params: {
     });
   }
 
-  const combinedSystemContext = [wsCtx.workspaceContext, histCtx.systemContext]
+  const combinedSystemContext = [
+    wsCtx.workspaceContext,
+    histCtx.systemContext,
+    inGitRepo || wsCtx.selectedFiles.length > 0 ? STRUCTURED_ACTION_INSTRUCTION : "",
+  ]
     .filter(Boolean)
     .join("\n\n");
 
@@ -298,7 +353,87 @@ export async function runPromptTask(params: {
     });
 
     const tokensUsed = result.tokensIn + result.tokensOut;
-    params.history?.recordTurn(masked, result.text, tokensUsed);
+    const parsedActions = parseAgentActions(result.text);
+    const editsToApply = result.proposedEdits?.length
+      ? result.proposedEdits
+      : parsedActions.edits;
+    const commandsToRun = result.proposedCommands?.length
+      ? result.proposedCommands
+      : parsedActions.commands;
+
+    const riskFindings = classifyRisk(
+      editsToApply,
+      commandsToRun,
+      contract.requireApprovalFor
+    );
+    for (const finding of riskFindings) {
+      params.onStep?.({
+        kind: "warn",
+        message: `Approval required (${finding.risk})`,
+        detail: finding.action,
+      });
+      await emitTaskEvent(taskId, "approval.requested", "policy", {
+        action: finding.action,
+        risk: finding.risk,
+        why: "Policy requires human approval for this action",
+      });
+      const decision = await waitForApprovalDecision({
+        taskId,
+        promptId: contract.promptId,
+        finding,
+        ...(params.onApprovalPrompt ? { promptTerminal: params.onApprovalPrompt } : {}),
+      });
+      await emitTaskEvent(taskId, "approval.decided", "user", {
+        decision: decision.approved ? "approved" : "rejected",
+        decidedVia: decision.decidedVia,
+      });
+      if (!decision.approved) {
+        return {
+          exitCode: EXIT_APPROVAL,
+          taskId,
+          ...(activeWorktreeDir ? { worktreeDir: activeWorktreeDir } : {}),
+          ...(activeBranch ? { branch: activeBranch } : {}),
+          promptId: contract.promptId,
+          errorMessage: `Action rejected or expired (${finding.risk}: ${finding.action})`,
+        };
+      }
+      params.onStep?.({
+        kind: "info",
+        message: `Approved via ${decision.decidedVia}`,
+        detail: finding.action,
+      });
+    }
+
+    if (editsToApply.length > 0) {
+      const editResult = await applyStructuredEdits(
+        workDir,
+        editsToApply.map((e) => ({
+          ...e,
+          ...(e.content !== undefined
+            ? { content: unmaskSecrets(e.content, placeholders) }
+            : {}),
+        })),
+        {
+          writePathAllowlist: contract.writePathAllowlist,
+          writePathDenylist: contract.writePathDenylist,
+        }
+      );
+
+      for (const p of editResult.applied) {
+        params.onStep?.({ kind: "edit", message: `Edited ${p}` });
+        await emitTaskEvent(taskId, "file.edited", adapter.name, { path: p });
+      }
+      for (const b of editResult.blocked) {
+        params.onStep?.({
+          kind: "warn",
+          message: `Blocked write (policy): ${b.path}`,
+          detail: b.reason,
+        });
+      }
+    }
+
+    const displayText = parsedActions.cleanText || result.text;
+    params.history?.recordTurn(masked, displayText, tokensUsed);
 
     let rolloverSaved = pendingRolloverSaved;
     if (params.history) {
@@ -319,34 +454,141 @@ export async function runPromptTask(params: {
 
     await setLocalCache({
       cacheKey,
-      result: result.text,
+      result: displayText,
       tokens: tokensUsed,
       createdAt: new Date().toISOString(),
     });
     await apiRequest(`/v1/tasks/${taskId}/cache`, {
       method: "POST",
-      body: { cacheKey, result: result.text, tokens: tokensUsed },
+      body: { cacheKey, result: displayText, tokens: tokensUsed },
     }).catch(() => {});
 
-    const changes = await diffStatsSince(params.cwd);
+    const changes = await diffStatsSince(workDir);
     if (changes.length > 0) {
+      const patches = await diffPatchByFile(workDir);
       await apiRequest(`/v1/tasks/${taskId}/changes`, {
         method: "POST",
         body: {
-          changes: changes.map((c) => ({ ...c, promptId: contract.promptId })),
+          changes: changes.map((c) => ({
+            ...c,
+            promptId: contract.promptId,
+            ...(patches.get(c.path) ? { diffRef: patches.get(c.path) } : {}),
+          })),
         },
       });
+      const commitSha = await commitWithPromptTrailer(workDir, masked, contract.promptId).catch(
+        () => null
+      );
+      if (commitSha) {
+        params.onStep?.({
+          kind: "cmd",
+          message: `Committed on task branch (${commitSha.slice(0, 7)})`,
+          detail: `InstantDev-Prompt: ${contract.promptId}`,
+        });
+      }
     }
 
-    params.onStep?.({
-      kind: "verify",
-      message: "Verified",
-      detail: "Local verification gate passed",
-    });
-    await emitTaskEvent(taskId, "verify.result", adapter.name, {
-      status: "verified",
-      summary: "Local verification gate passed",
-    });
+    let totalTokensUsed = tokensUsed;
+    let verifyPassed = true;
+    let verifySummary = "Read-only response (no workspace edits)";
+
+    if (editsToApply.length > 0 || commandsToRun.length > 0) {
+      const verifyCmd = await detectVerificationCommand(workDir, commandsToRun);
+      if (verifyCmd) {
+        let attempt = 0;
+        const maxRepairs = 2;
+        while (true) {
+          params.onStep?.({ kind: "cmd", message: `Running verification`, detail: verifyCmd });
+          await emitTaskEvent(taskId, "test.started", "verifier", { command: verifyCmd });
+          const vRes = await runVerification(workDir, verifyCmd);
+          await emitTaskEvent(taskId, "test.finished", "verifier", {
+            passed: vRes.passed ? "1" : "0",
+            failed: vRes.passed ? "0" : "1",
+            exitCode: vRes.exitCode,
+          });
+
+          if (vRes.passed) {
+            verifyPassed = true;
+            verifySummary = `Verification passed (${verifyCmd} in ${vRes.durationMs}ms)`;
+            break;
+          }
+
+          if (attempt >= maxRepairs) {
+            verifyPassed = false;
+            verifySummary = `Verification failed (${verifyCmd}, exit ${vRes.exitCode}) after ${maxRepairs} repair attempts`;
+            break;
+          }
+
+          attempt += 1;
+          params.onStep?.({
+            kind: "warn",
+            message: `Verification failed — repair attempt ${attempt}/${maxRepairs}`,
+            detail: `exit ${vRes.exitCode}`,
+          });
+
+          const repairPrompt = [
+            `The verification command \`${verifyCmd}\` failed (exit ${vRes.exitCode}).`,
+            `Fix the issue using an \`\`\`instantdev-actions block. Failure output:`,
+            vRes.outputMasked,
+          ].join("\n\n");
+
+          const repairResult = await adapter.invoke({
+            model: contract.selectedModel,
+            promptMasked: repairPrompt,
+            ...(combinedSystemContext ? { contextSummary: combinedSystemContext } : {}),
+          });
+          totalTokensUsed += repairResult.tokensIn + repairResult.tokensOut;
+          const repairActions = parseAgentActions(repairResult.text);
+          if (repairActions.edits.length === 0) {
+            verifyPassed = false;
+            verifySummary = `Verification failed (${verifyCmd}); repair produced no edits`;
+            break;
+          }
+          const repairRisks = classifyRisk(
+            repairActions.edits,
+            repairActions.commands,
+            contract.requireApprovalFor
+          );
+          if (repairRisks.length > 0) {
+            verifyPassed = false;
+            verifySummary = `Repair blocked: requires approval (${repairRisks[0]!.risk})`;
+            break;
+          }
+          const appliedRepair = await applyStructuredEdits(workDir, repairActions.edits, {
+            writePathAllowlist: contract.writePathAllowlist,
+            writePathDenylist: contract.writePathDenylist,
+          });
+          for (const p of appliedRepair.applied) {
+            params.onStep?.({ kind: "edit", message: `Repair edited ${p}` });
+            await emitTaskEvent(taskId, "file.edited", adapter.name, { path: p });
+          }
+        }
+      } else {
+        verifySummary = "Edits applied (no automated test runner found in workspace)";
+      }
+    }
+
+    if (verifyPassed) {
+      params.onStep?.({
+        kind: "verify",
+        message: "Verified",
+        detail: verifySummary,
+      });
+      await emitTaskEvent(taskId, "verify.result", "verifier", {
+        status: "verified",
+        summary: verifySummary,
+      });
+    } else {
+      params.onStep?.({
+        kind: "warn",
+        message: "Verification failed",
+        detail: verifySummary,
+      });
+      await emitTaskEvent(taskId, "verify.result", "verifier", {
+        status: "failed",
+        summary: verifySummary,
+      });
+    }
     await emitTaskEvent(taskId, "prompt.completed", adapter.name, {
       promptId: contract.promptId,
     });
@@ -372,12 +614,16 @@ export async function runPromptTask(params: {
     });
 
     return {
-      exitCode: EXIT_OK,
+      exitCode: verifyPassed ? EXIT_OK : EXIT_VERIFY_FAILED,
       taskId,
+      ...(activeWorktreeDir ? { worktreeDir: activeWorktreeDir } : {}),
+      ...(activeBranch ? { branch: activeBranch } : {}),
       promptId: contract.promptId,
-      responseText: unmaskSecrets(result.text, placeholders),
+      ...(verifyPassed
+        ? { responseText: unmaskSecrets(displayText, placeholders) }
+        : { errorMessage: verifySummary }),
       fromCache: false,
-      tokensUsed,
+      tokensUsed: totalTokensUsed,
       tokensSaved: histCtx.pruningSavedTokens + workspacePruningSaved + rolloverSaved,
     };
   } catch (err) {

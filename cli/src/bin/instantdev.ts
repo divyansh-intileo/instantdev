@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
 import os from "node:os";
+import readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
 import { promisify } from "node:util";
 import { Command } from "commander";
 import { apiRequest } from "../core/api.js";
@@ -13,6 +15,7 @@ import {
 } from "../core/auth.js";
 import { clearOutbox, readOutbox } from "../core/outbox.js";
 import { confirmSecretHandling, connectProviderInteractive, printProviderStatus } from "../core/connect.js";
+import { rollbackPromptCommit } from "../core/git.js";
 import { discoverProviderModels } from "../core/providers.js";
 import { startInteractiveShell } from "../core/repl.js";
 import { printStep } from "../core/ui.js";
@@ -203,6 +206,19 @@ program
       noCache: !opts.cache,
       maskingMode,
       onStep: (s) => printStep(s.kind, s.message, s.detail),
+      ...(process.stdin.isTTY
+        ? {
+            onApprovalPrompt: async (question: string, signal: AbortSignal) => {
+              const rl = readline.createInterface({ input, output, terminal: true });
+              try {
+                const ans = await rl.question(`⚠ ${question}`, { signal }).catch(() => "n");
+                return ans.trim().toLowerCase() === "y" || ans.trim().toLowerCase() === "yes";
+              } finally {
+                rl.close();
+              }
+            },
+          }
+        : {}),
     });
     if (res.responseText) console.log(res.responseText);
     if (res.errorMessage) console.error(`Error: ${res.errorMessage}`);
@@ -258,6 +274,19 @@ program
   .action(async (taskId: string, opts: { byPrompt?: boolean }) => {
     const res = await apiRequest(`/v1/tasks/${taskId}/changes${opts.byPrompt ? "?groupBy=prompt" : ""}`);
     console.log(JSON.stringify(res, null, 2));
+  });
+
+program
+  .command("rollback <taskId> <promptId>")
+  .description("Roll back a specific prompt commit on the task branch")
+  .action(async (taskId: string, promptId: string) => {
+    const gitRes = await rollbackPromptCommit(process.cwd(), promptId);
+    if (!gitRes.ok) {
+      console.error(gitRes.error);
+      process.exit(EXIT_GENERIC);
+    }
+    await apiRequest(`/v1/tasks/${taskId}/prompts/${promptId}/rollback`, { method: "POST" });
+    console.log(`Rolled back prompt ${promptId} (reverted ${gitRes.revertedCommit?.slice(0, 7)})`);
   });
 
 program

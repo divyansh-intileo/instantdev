@@ -1,23 +1,38 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AntigravityAdapter,
+  applyStructuredEdits,
   buildContinuationPack,
   ClaudeAdapter,
+  classifyRisk,
   collectWorkspaceContext,
+  commitWithPromptTrailer,
   computeCacheKey,
+  createTaskWorktree,
+  detectVerificationCommand,
+  diffPatchByFile,
+  diffStatsSince,
   enqueueOutbox,
   getLocalCache,
   isExcludedSecretFile,
+  isPathAllowed,
+  isWorkingTreeDirty,
   loadProviderSecrets,
   LocalLlmAdapter,
   maskSecrets,
+  parseAgentActions,
   parseReplLine,
   readOutbox,
   removeSecrets,
+  removeTaskWorktree,
+  rollbackPromptCommit,
   RollingHistoryManager,
+  runVerification,
   saveProviderSecrets,
   selectProviderAdapter,
   setLocalCache,
@@ -26,6 +41,8 @@ import {
   StubProviderAdapter,
   unmaskSecrets,
 } from "../src/index.js";
+
+const execFileAsync = promisify(execFile);
 
 describe("@instantdev/cli", () => {
   const tmpDirs: string[] = [];
@@ -197,5 +214,158 @@ describe("@instantdev/cli", () => {
     expect(ctx.workspaceContext).not.toContain("node_modules");
     expect(ctx.workspaceContext).not.toContain("ghp_1234567890");
     expect(ctx.workspaceContext).toContain("«SECRET_1»");
+  });
+
+  it("creates isolated task worktree, commits with InstantDev-Prompt trailer, and rolls back", async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), "instantdev-git-"));
+    const wtDir = path.join(os.tmpdir(), `instantdev-wt-${Date.now()}`);
+    tmpDirs.push(repo, wtDir);
+
+    await execFileAsync("git", ["init"], { cwd: repo });
+    await execFileAsync("git", ["config", "user.email", "dev@example.com"], { cwd: repo });
+    await execFileAsync("git", ["config", "user.name", "Dev"], { cwd: repo });
+    await fs.writeFile(path.join(repo, "app.ts"), "export const v = 1;\n");
+    await execFileAsync("git", ["add", "."], { cwd: repo });
+    await execFileAsync("git", ["commit", "-m", "init"], { cwd: repo });
+
+    // Dirty check
+    expect(await isWorkingTreeDirty(repo)).toBe(false);
+    await fs.writeFile(path.join(repo, "scratch.txt"), "uncommitted\n");
+    expect(await isWorkingTreeDirty(repo)).toBe(true);
+
+    // Worktree isolates from HEAD without touching main repo
+    const wt = await createTaskWorktree(repo, "task12345678", "add-otp-limit", wtDir);
+    expect(wt.branch).toBe("instantdev/12345678-add-otp-limit");
+    expect(await isWorkingTreeDirty(wt.worktreeDir)).toBe(false);
+
+    // Edit in worktree, diffStatsSince, diffPatchByFile, commit with trailer
+    await fs.writeFile(
+      path.join(wt.worktreeDir, "app.ts"),
+      "export const v = 2;\n// token: ghp_1234567890abcdef1234567890abcdef1234\n"
+    );
+    const stats = await diffStatsSince(wt.worktreeDir);
+    expect(stats).toEqual([{ path: "app.ts", status: "modified", add: 2, del: 1 }]);
+    const patches = await diffPatchByFile(wt.worktreeDir);
+    expect(patches.get("app.ts")).toContain("+export const v = 2;");
+    expect(patches.get("app.ts")).not.toContain("ghp_1234567890");
+    expect(patches.get("app.ts")).toContain("«SECRET_1»");
+
+    const sha = await commitWithPromptTrailer(wt.worktreeDir, "Update v to 2", "prompt_99");
+    expect(sha).toBeTruthy();
+    const { stdout: logOut } = await execFileAsync("git", ["log", "-n", "1", "--pretty=%B"], {
+      cwd: wt.worktreeDir,
+    });
+    expect(logOut).toContain("InstantDev-Prompt: prompt_99");
+
+    // Rollback prompt commit
+    const rb = await rollbackPromptCommit(wt.worktreeDir, "prompt_99");
+    expect(rb.ok).toBe(true);
+    const contentAfter = await fs.readFile(path.join(wt.worktreeDir, "app.ts"), "utf8");
+    expect(contentAfter).toBe("export const v = 1;\n");
+
+    await removeTaskWorktree(repo, wt.worktreeDir);
+  });
+
+  it("parses structured agent edits and enforces path allowlist/denylist guardrails", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "instantdev-guard-"));
+    tmpDirs.push(tmp);
+
+    const rawResponse = [
+      "Added OTP rate limiter.",
+      "```instantdev-actions",
+      JSON.stringify({
+        edits: [
+          { path: "src/otp.ts", content: "export const limit = 3;\n" },
+          { path: ".env", content: "SECRET=hack\n" },
+          { path: "../escape.ts", content: "bad\n" },
+          { path: "certs/key.pem", content: "bad\n" },
+        ],
+        commands: ["pnpm test"],
+      }),
+      "```",
+    ].join("\n");
+
+    const parsed = parseAgentActions(rawResponse);
+    expect(parsed.cleanText).toBe("Added OTP rate limiter.");
+    expect(parsed.edits).toHaveLength(4);
+    expect(parsed.commands).toEqual(["pnpm test"]);
+
+    expect(isPathAllowed(tmp, "../escape.ts", ["**/*"], []).allowed).toBe(false);
+    expect(isPathAllowed(tmp, ".env.local", ["**/*"], [".env*"]).allowed).toBe(false);
+    expect(isPathAllowed(tmp, "src/otp.ts", ["src/**"], [".env*"]).allowed).toBe(true);
+
+    const applied = await applyStructuredEdits(tmp, parsed.edits, {
+      writePathAllowlist: ["src/**"],
+      writePathDenylist: [".env*", "**/*.pem", ".git/**"],
+    });
+    expect(applied.applied).toEqual(["src/otp.ts"]);
+    expect(applied.blocked.map((b) => b.path)).toEqual([".env", "../escape.ts", "certs/key.pem"]);
+    expect(await fs.readFile(path.join(tmp, "src/otp.ts"), "utf8")).toBe("export const limit = 3;\n");
+  });
+
+  it("classifies risky edits and commands requiring human approval", () => {
+    const policy = [
+      "migration",
+      "dependency_add",
+      "git_push",
+      "deploy",
+      "policy_change",
+      "destructive_cmd",
+    ] as const;
+
+    expect(
+      classifyRisk(
+        [{ path: "src/otp.ts", content: "export const x = 1;" }],
+        ["pnpm test"],
+        [...policy]
+      )
+    ).toEqual([]);
+
+    const findings = classifyRisk(
+      [
+        { path: "package.json", content: "{}" },
+        { path: "db/migrations/001_init.sql", content: "CREATE TABLE t;" },
+      ],
+      ["pnpm add zod", "git push origin main", "rm -rf /tmp/foo"],
+      [...policy]
+    );
+    expect(findings.map((f) => f.risk)).toEqual([
+      "dependency_add",
+      "migration",
+      "dependency_add",
+      "git_push",
+      "destructive_cmd",
+    ]);
+  });
+
+  it("detects verification command and runs tests while masking secrets in output", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "instantdev-verify-"));
+    tmpDirs.push(tmp);
+
+    await fs.writeFile(
+      path.join(tmp, "package.json"),
+      JSON.stringify({ name: "sample", scripts: { test: "echo \"Error: no test specified\" && exit 1" } })
+    );
+    expect(await detectVerificationCommand(tmp)).toBeNull();
+    expect(await detectVerificationCommand(tmp, ["pnpm test"])).toBe("pnpm test");
+
+    await fs.writeFile(
+      path.join(tmp, "package.json"),
+      JSON.stringify({ name: "sample", scripts: { test: "node -e 'console.log(\"ok\")'" } })
+    );
+    expect(await detectVerificationCommand(tmp)).toBe("npm test");
+
+    const passRes = await runVerification(tmp, "node -e \"console.log('tests passed')\"");
+    expect(passRes.passed).toBe(true);
+    expect(passRes.exitCode).toBe(0);
+
+    const failRes = await runVerification(
+      tmp,
+      "node -e \"console.error('failed with ghp_1234567890abcdef1234567890abcdef1234'); process.exit(1)\""
+    );
+    expect(failRes.passed).toBe(false);
+    expect(failRes.exitCode).toBe(1);
+    expect(failRes.outputMasked).not.toContain("ghp_1234567890");
+    expect(failRes.outputMasked).toContain("«SECRET_1»");
   });
 });

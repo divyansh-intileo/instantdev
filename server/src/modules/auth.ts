@@ -140,6 +140,7 @@ export function createAuthRouter(redis: RedisLike): Router {
           maxTokensPerPrompt: 100_000,
           maxCostUsdPerTask: 25,
           allowResponseCache: true,
+          taskRoutingRules: [],
         },
       });
 

@@ -1,124 +1,200 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ShieldAlert, X } from "lucide-react";
-import { Link } from "react-router-dom";
-import { apiFetch } from "../../lib/api.ts";
+import { useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Check, GraduationCap, ShieldAlert, X } from 'lucide-react'
+import { Link } from 'react-router'
+import { apiFetch } from '../../lib/api'
+import { Card, EmptyState, PageHeader, SkeletonRows } from '../../components/ui'
+
+type Approval = {
+  id: string
+  action: string
+  taskId: string
+  risk: string
+  status: string
+  decidedVia?: string
+  createdAt?: string
+}
 
 export function ApprovalsPage() {
-  const qc = useQueryClient();
-  const [filter, setFilter] = useState<"all" | "pending" | "approved" | "rejected">("all");
+  const qc = useQueryClient()
+  const [section, setSection] = useState<'approvals' | 'learning'>('approvals')
+  const [filter, setFilter] = useState('pending')
+  const [reasons, setReasons] = useState<Record<string, string>>({})
+  const [actionError, setActionError] = useState('')
 
-  const q = useQuery({
-    queryKey: ["approvals"],
-    queryFn: () =>
-      apiFetch<{
-        approvals: Array<{
-          id: string;
-          taskId: string;
-          action: string;
-          risk: string;
-          status: string;
-          decidedVia?: string;
-          createdAt?: string;
-        }>;
-      }>("/v1/approvals"),
+  const approvals = useQuery({
+    queryKey: ['approvals'],
+    queryFn: () => apiFetch<{ approvals: Approval[] }>('/v1/approvals'),
     refetchInterval: 5000,
-  });
+  })
 
   const decide = useMutation({
-    mutationFn: ({ id, decision }: { id: string; decision: "approved" | "rejected" }) =>
+    mutationFn: ({
+      id,
+      decision,
+      reason,
+    }: {
+      id: string
+      decision: 'approved' | 'rejected'
+      reason?: string
+    }) =>
       apiFetch(`/v1/approvals/${id}/decide`, {
-        method: "POST",
-        body: { decision, decidedVia: "web" },
+        method: 'POST',
+        body: JSON.stringify({
+          decision,
+          decidedVia: 'web',
+          ...(reason ? { reason } : {}),
+        }),
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["approvals"] });
-      void qc.invalidateQueries({ queryKey: ["approvals", "pending-count"] });
+      setActionError('')
+      void qc.invalidateQueries({ queryKey: ['approvals'] })
+      void qc.invalidateQueries({ queryKey: ['approvals', 'pending-count'] })
+      void qc.invalidateQueries({ queryKey: ['tasks'] })
     },
-  });
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : 'Failed to record decision')
+    },
+  })
 
-  const items = (q.data?.approvals ?? []).filter(
-    (a) => filter === "all" || a.status === filter
-  );
+  const allApprovals = approvals.data?.approvals ?? []
+  const pendingCount = allApprovals.filter((a) => a.status === 'pending').length
+  const items = allApprovals.filter((item) => filter === 'all' || item.status === filter)
 
   return (
-    <div style={{ display: "grid", gap: 16 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>Human Approvals</h1>
-          <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>
-            First answer wins across CLI and Web UI. Timeouts auto-reject.
-          </div>
-        </div>
-        <div style={{ display: "flex", gap: 6 }}>
-          {(["all", "pending", "approved", "rejected"] as const).map((tab) => (
-            <button
-              key={tab}
-              className={`btn sm ${filter === tab ? "" : "secondary"}`}
-              onClick={() => setFilter(tab)}
-            >
-              {tab}
-            </button>
-          ))}
-        </div>
+    <>
+      <PageHeader
+        eyebrow="Human oversight"
+        title="Approvals queue"
+        description="Review sensitive actions before an agent can continue."
+      />
+      <div className="section-tabs">
+        <button
+          className={section === 'approvals' ? 'active' : ''}
+          onClick={() => setSection('approvals')}
+        >
+          <ShieldAlert size={15} /> Action approvals {pendingCount > 0 && <span>{pendingCount}</span>}
+        </button>
+        <button
+          className={section === 'learning' ? 'active' : ''}
+          onClick={() => setSection('learning')}
+        >
+          <GraduationCap size={16} /> Learning proposals
+        </button>
       </div>
 
-      <div className="card">
-        {items.length === 0 ? (
-          <div style={{ color: "var(--muted)", fontSize: 13, textAlign: "center", padding: "24px 0" }}>
-            No {filter === "all" ? "" : filter} approvals.
+      {section === 'learning' ? (
+        <Card>
+          <div className="section-heading">
+            <div>
+              <h2>Learning proposals</h2>
+              <p>Review suggested changes to agent behavior before they become policy.</p>
+            </div>
           </div>
-        ) : (
-          <div style={{ display: "grid", gap: 10 }}>
-            {items.map((a) => (
-              <div
-                key={a.id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  border: "1px solid var(--border)",
-                  background: "var(--bg-elevated)",
-                  padding: 14,
-                  borderRadius: 10,
-                }}
+          <EmptyState
+            title="No learning proposals"
+            detail="Agents have not proposed any durable behavior changes."
+          />
+        </Card>
+      ) : (
+        <Card className="approval-card">
+          <div className="filter-pills approval-filters">
+            {['pending', 'approved', 'rejected', 'all'].map((item) => (
+              <button
+                className={filter === item ? 'active' : ''}
+                onClick={() => setFilter(item)}
+                key={item}
               >
-                <div style={{ display: "grid", gap: 4 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <ShieldAlert size={15} color="var(--warn)" />
-                    <strong style={{ fontSize: 14 }}>{a.action}</strong>
-                    <span className="badge">{a.risk}</span>
-                    <span className={`badge ${a.status}`}>{a.status}</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    Task:{" "}
-                    <Link to={`/tasks/${a.taskId}`} style={{ color: "#818cf8" }}>
-                      {a.taskId.slice(-8)}
-                    </Link>
-                    {a.decidedVia ? ` · decided via ${a.decidedVia}` : ""}
-                  </div>
-                </div>
-                {a.status === "pending" && (
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      className="btn success sm"
-                      onClick={() => decide.mutate({ id: a.id, decision: "approved" })}
-                    >
-                      <Check size={13} /> Approve
-                    </button>
-                    <button
-                      className="btn danger sm"
-                      onClick={() => decide.mutate({ id: a.id, decision: "rejected" })}
-                    >
-                      <X size={13} /> Reject
-                    </button>
-                  </div>
-                )}
-              </div>
+                {item}
+              </button>
             ))}
           </div>
-        )}
-      </div>
-    </div>
-  );
+
+          {actionError && <p className="form-error" style={{ marginBottom: 12 }}>{actionError}</p>}
+
+          {approvals.isPending ? (
+            <SkeletonRows count={4} />
+          ) : approvals.isError ? (
+            <EmptyState
+              title="Approvals unavailable"
+              detail="The approval service could not be reached. No sensitive action can be authorized from this view."
+            />
+          ) : items.length === 0 ? (
+            <EmptyState title={`No ${filter} approvals`} />
+          ) : (
+            <div className="approval-list">
+              {items.map((item) => (
+                <article key={item.id}>
+                  <div className="approval-main">
+                    <span className="risk-icon">
+                      <ShieldAlert size={18} />
+                    </span>
+                    <div>
+                      <span className={`risk-badge risk-${item.risk}`}>
+                        {item.risk.replace(/_/g, ' ')}
+                      </span>{' '}
+                      <span className="badge">{item.status}</span>
+                      <h3>{item.action}</h3>
+                      <p>
+                        <Link to={`/tasks/${item.taskId}`}>
+                          <code>{item.taskId}</code>
+                        </Link>{' '}
+                        · Requested{' '}
+                        {item.createdAt
+                          ? new Date(item.createdAt).toLocaleString()
+                          : 'at an unavailable time'}
+                        {item.decidedVia ? ` · Decided via ${item.decidedVia}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  {item.status === 'pending' && (
+                    <>
+                      <label>
+                        Decision reason
+                        <input
+                          placeholder="Add a reason for the audit log…"
+                          value={reasons[item.id] ?? ''}
+                          onChange={(e) =>
+                            setReasons((prev) => ({ ...prev, [item.id]: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <div className="approval-actions">
+                        <button
+                          className="reject"
+                          disabled={decide.isPending}
+                          onClick={() =>
+                            decide.mutate({
+                              id: item.id,
+                              decision: 'rejected',
+                              reason: reasons[item.id],
+                            })
+                          }
+                        >
+                          <X size={14} /> Reject
+                        </button>
+                        <button
+                          className="approve"
+                          disabled={decide.isPending}
+                          onClick={() =>
+                            decide.mutate({
+                              id: item.id,
+                              decision: 'approved',
+                              reason: reasons[item.id],
+                            })
+                          }
+                        >
+                          <Check size={14} /> Approve
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+    </>
+  )
 }
