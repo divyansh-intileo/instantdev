@@ -1,0 +1,30 @@
+{
+  "name": "@instantdev/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "instantdev": "./dist/bin/instantdev.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b && pnpm bundle",
+    "bundle": "esbuild src/bin/instantdev.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/instantdev.mjs --banner:js='import { createRequire } from \"module\"; const require = createRequire(import.meta.url);'",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@instantdev/shared": "workspace:*",
+    "commander": "^12.1.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.14",
+    "esbuild": "^0.28.2"
+  }
+}

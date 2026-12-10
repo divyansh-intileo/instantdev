@@ -1,0 +1,320 @@
+#!/usr/bin/env node
+import { execFile } from "node:child_process";
+import os from "node:os";
+import { promisify } from "node:util";
+import { Command } from "commander";
+import { apiRequest } from "../core/api.js";
+import {
+  clearTokens,
+  loadConfig,
+  loadTokens,
+  saveConfig,
+  saveTokens,
+} from "../core/auth.js";
+import { clearOutbox, readOutbox } from "../core/outbox.js";
+import { confirmSecretHandling, connectProviderInteractive, printProviderStatus } from "../core/connect.js";
+import { discoverProviderModels } from "../core/providers.js";
+import { startInteractiveShell } from "../core/repl.js";
+import { printStep } from "../core/ui.js";
+import {
+  EXIT_AUTH,
+  EXIT_GENERIC,
+  EXIT_OK,
+  readProjectLink,
+  runPromptTask,
+  writeProjectLink,
+} from "../core/runner.js";
+import { subscribeChannel } from "../core/ws.js";
+
+const execFileAsync = promisify(execFile);
+
+const program = new Command();
+program
+  .name("instantdev")
+  .description("InstantDev CLI & local governed runner")
+  .version("0.1.0")
+  .action(async () => {
+    await startInteractiveShell();
+  });
+
+program
+  .command("shell")
+  .alias("chat")
+  .description("Start interactive InstantDev CLI session")
+  .option("--model <m>", "Initial model ID")
+  .action(async (opts: { model?: string }) => {
+    await startInteractiveShell(opts);
+  });
+
+program
+  .command("login")
+  .description("Authenticate CLI via OAuth 2.0 Device Flow")
+  .action(async () => {
+    const dc = await apiRequest<{
+      deviceCode: string;
+      userCode: string;
+      verificationUri: string;
+      expiresIn: number;
+      interval: number;
+    }>("/v1/auth/device/code", {
+      method: "POST",
+      auth: false,
+      body: {
+        clientId: "cli",
+        deviceName: os.hostname(),
+        os: process.platform,
+      },
+    });
+
+    const authUrl = `${dc.verificationUri}?code=${dc.userCode}`;
+    console.log(`Open ${authUrl}`);
+    console.log(`Device code: ${dc.userCode}`);
+
+    // Best-effort browser open; ignore failures on headless/SSH boxes
+    const opener =
+      process.platform === "darwin"
+        ? "open"
+        : process.platform === "win32"
+          ? "cmd"
+          : "xdg-open";
+    const openArgs = process.platform === "win32" ? ["/c", "start", "", authUrl] : [authUrl];
+    execFile(opener, openArgs, () => {});
+
+    const deadline = Date.now() + dc.expiresIn * 1000;
+    let intervalMs = dc.interval * 1000;
+
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, intervalMs));
+      try {
+        const tok = await apiRequest<{
+          accessToken: string;
+          refreshToken: string;
+          deviceId: string;
+          user: { id: string; email: string; name: string; orgId: string; role: string };
+        }>("/v1/auth/device/token", {
+          method: "POST",
+          auth: false,
+          body: { clientId: "cli", deviceCode: dc.deviceCode },
+        });
+        await saveTokens(tok);
+        const cfg = await loadConfig();
+        await saveConfig({ ...cfg, deviceId: tok.deviceId, orgId: tok.user.orgId });
+        console.log(`Logged in as ${tok.user.email} (role: ${tok.user.role})`);
+        process.exit(EXIT_OK);
+      } catch (err: unknown) {
+        const code = (err as { code?: string }).code;
+        if (code === "slow_down") intervalMs += 5000;
+        else if (code === "authorization_pending") continue;
+        else {
+          console.error(`Login failed: ${(err as Error).message}`);
+          process.exit(EXIT_AUTH);
+        }
+      }
+    }
+    console.error("Device login timed out");
+    process.exit(EXIT_AUTH);
+  });
+
+program
+  .command("logout")
+  .description("Clear local credentials")
+  .action(async () => {
+    await clearTokens();
+    console.log("Logged out.");
+  });
+
+program
+  .command("whoami")
+  .description("Show current authenticated user and device")
+  .action(async () => {
+    const tokens = await loadTokens();
+    if (!tokens) {
+      console.error("Not logged in. Run: instantdev login");
+      process.exit(EXIT_AUTH);
+    }
+    console.log(`${tokens.user.email} (role: ${tokens.user.role}, device: ${tokens.deviceId})`);
+  });
+
+program
+  .command("doctor")
+  .description("Check Node, Git, config, and API connectivity")
+  .action(async () => {
+    const gitVer = await execFileAsync("git", ["--version"]).then((r) => r.stdout.trim()).catch(() => "missing");
+    const cfg = await loadConfig();
+    console.log(`Node: ${process.version}`);
+    console.log(`Git: ${gitVer}`);
+    console.log(`API URL: ${cfg.apiUrl}`);
+    const health = await fetch(`${cfg.apiUrl}/healthz`).then((r) => r.ok).catch(() => false);
+    console.log(`Server reachable: ${health ? "yes" : "no"}`);
+  });
+
+program
+  .command("init")
+  .description("Link current repo to an InstantDev project")
+  .option("--project <id>", "Existing project ID")
+  .option("--name <name>", "New project name")
+  .action(async (opts: { project?: string; name?: string }) => {
+    const tokens = await loadTokens();
+    if (!tokens) {
+      console.error("Not logged in. Run: instantdev login");
+      process.exit(EXIT_AUTH);
+    }
+    let projectId = opts.project;
+    if (!projectId) {
+      const teams = await apiRequest<{ teams: Array<{ id: string }> }>("/v1/teams");
+      const teamId = teams.teams[0]?.id;
+      if (!teamId) throw new Error("No team found");
+      const created = await apiRequest<{ id: string }>("/v1/projects", {
+        method: "POST",
+        body: { name: opts.name ?? "repo-project", teamId },
+      });
+      projectId = created.id;
+    }
+    await writeProjectLink(process.cwd(), {
+      projectId,
+      orgId: tokens.user.orgId,
+      policyVersion: 1,
+    });
+    console.log(`Linked repo to project ${projectId}`);
+  });
+
+program
+  .command("run <prompt>")
+  .description("Run a governed prompt on the current repo")
+  .option("--model <m>", "Model ID")
+  .option("--no-cache", "Bypass response cache")
+  .option("--detach", "Run in background")
+  .action(async (prompt: string, opts: { model?: string; cache: boolean; detach?: boolean }) => {
+    const link = await readProjectLink(process.cwd());
+    if (!link) {
+      console.error("Repo not linked. Run: instantdev init");
+      process.exit(EXIT_GENERIC);
+    }
+    const maskingMode = await confirmSecretHandling(prompt);
+    if (maskingMode === "cancel") {
+      console.log("Prompt cancelled.");
+      process.exit(EXIT_OK);
+    }
+    const res = await runPromptTask({
+      cwd: process.cwd(),
+      projectId: link.projectId,
+      promptText: prompt,
+      ...(opts.model ? { model: opts.model } : {}),
+      noCache: !opts.cache,
+      maskingMode,
+      onStep: (s) => printStep(s.kind, s.message, s.detail),
+    });
+    if (res.responseText) console.log(res.responseText);
+    if (res.errorMessage) console.error(`Error: ${res.errorMessage}`);
+    process.exit(res.exitCode);
+  });
+
+const taskCmd = program.command("task").description("Manage tasks");
+taskCmd.command("list").action(async () => {
+  const res = await apiRequest<{ tasks: Array<{ id: string; title: string; status: string }> }>("/v1/tasks");
+  for (const t of res.tasks) {
+    console.log(`${t.id}  [${t.status}]  ${t.title}`);
+  }
+});
+taskCmd.command("status <id>").action(async (id: string) => {
+  const res = await apiRequest<{ task: { id: string; title: string; status: string; lastSeq: number } }>(`/v1/tasks/${id}`);
+  console.log(JSON.stringify(res.task, null, 2));
+});
+taskCmd.command("attach <id>").action(async (id: string) => {
+  console.log(`Attaching to task ${id}...`);
+  await subscribeChannel(`task:${id}`, 0, (msg) => {
+    if (msg.op === "event") {
+      console.log(JSON.stringify(msg.event));
+    }
+  });
+});
+taskCmd.command("pause <id>").action(async (id: string) => {
+  await apiRequest(`/v1/tasks/${id}/commands`, { method: "POST", body: { type: "pause", payload: {} } });
+  console.log("Paused.");
+});
+taskCmd.command("resume <id>").action(async (id: string) => {
+  await apiRequest(`/v1/tasks/${id}/commands`, { method: "POST", body: { type: "resume", payload: {} } });
+  console.log("Resumed.");
+});
+taskCmd.command("cancel <id>").action(async (id: string) => {
+  await apiRequest(`/v1/tasks/${id}/commands`, { method: "POST", body: { type: "cancel", payload: {} } });
+  console.log("Cancelled.");
+});
+
+program
+  .command("approve <approvalId>")
+  .option("--reject", "Reject the approval")
+  .action(async (approvalId: string, opts: { reject?: boolean }) => {
+    const res = await apiRequest(`/v1/approvals/${approvalId}/decide`, {
+      method: "POST",
+      body: { decision: opts.reject ? "rejected" : "approved", decidedVia: "cli" },
+    });
+    console.log(JSON.stringify(res));
+  });
+
+program
+  .command("changes <taskId>")
+  .option("--by-prompt", "Group changes by prompt")
+  .action(async (taskId: string, opts: { byPrompt?: boolean }) => {
+    const res = await apiRequest(`/v1/tasks/${taskId}/changes${opts.byPrompt ? "?groupBy=prompt" : ""}`);
+    console.log(JSON.stringify(res, null, 2));
+  });
+
+program
+  .command("usage")
+  .option("--task <id>", "Task ID")
+  .action(async (opts: { task?: string }) => {
+    const res = await apiRequest(opts.task ? `/v1/usage/tasks/${opts.task}` : "/v1/usage");
+    console.log(JSON.stringify(res, null, 2));
+  });
+
+const modelCmd = program.command("model").description("Manage models");
+modelCmd.command("list").action(async () => {
+  const res = await apiRequest("/v1/models");
+  const live = await discoverProviderModels();
+  console.log(JSON.stringify({ registry: res, live }, null, 2));
+});
+modelCmd.command("use <modelId>").action(async (modelId: string) => {
+  const cfg = await loadConfig();
+  await saveConfig({ ...cfg, defaultModel: modelId });
+  console.log(`Default model set to ${modelId}`);
+});
+
+program
+  .command("connect [provider]")
+  .description("Connect your own Antigravity, Claude, or Local LLM (or 'status')")
+  .action(async (provider?: string) => {
+    if (provider === "status") {
+      await printProviderStatus();
+      return;
+    }
+    await connectProviderInteractive(provider);
+  });
+
+const daemonCmd = program.command("daemon").description("Manage offline outbox & background sync");
+daemonCmd.command("status").action(async () => {
+  const items = await readOutbox();
+  console.log(`Queued outbox events: ${items.length}`);
+});
+daemonCmd.command("flush").action(async () => {
+  const items = await readOutbox();
+  console.log(`Flushed ${items.length} outbox items`);
+  await clearOutbox();
+});
+
+const cfgCmd = program.command("config").description("Get or set CLI config");
+cfgCmd.command("get <key>").action(async (key: string) => {
+  const cfg = await loadConfig();
+  console.log((cfg as unknown as Record<string, unknown>)[key]);
+});
+cfgCmd.command("set <key> <value>").action(async (key: string, value: string) => {
+  const cfg = await loadConfig();
+  (cfg as unknown as Record<string, unknown>)[key] = value;
+  await saveConfig(cfg);
+  console.log(`Set ${key}=${value}`);
+});
+
+program.parseAsync(process.argv).catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(EXIT_GENERIC);
+});

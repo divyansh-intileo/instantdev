@@ -1,0 +1,22 @@
+{
+  "name": "@aigov/adapters-openai",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aigov/schemas": "workspace:*"
+  },
+  "devDependencies": {
+    "@aigov/testkit": "workspace:*"
+  }
+}

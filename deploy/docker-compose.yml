@@ -1,0 +1,48 @@
+services:
+  mongo:
+    image: mongo:8.0
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+
+  server:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      MONGO_URI: mongodb://mongo:27017/instantdev?replicaSet=rs0
+      REDIS_URL: redis://redis:6379
+      APP_URL: http://localhost:5173
+      API_URL: http://localhost:4000
+    ports:
+      - "4000:4000"
+    depends_on:
+      - mongo
+      - redis
+
+  client:
+    build:
+      context: ..
+      dockerfile: client/Dockerfile
+    ports:
+      - "8080:8080"
+    depends_on:
+      - server
+
+volumes:
+  mongo_data:

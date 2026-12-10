@@ -1,0 +1,11 @@
+packages:
+  - "packages/*"
+  - "shared"
+  - "server"
+  - "client"
+  - "cli"
+
+allowBuilds:
+  esbuild: true
+  mongodb-memory-server: true
+  msgpackr-extract: true

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+InstantDev_Complete_Product_Vision_and_Autonomous_Development_Blueprint_v2 (1).docx
+AIGov CLI — Production-Ready Plan.md
+InstantDev MERN + CLI Architecture and Phased Plan.md

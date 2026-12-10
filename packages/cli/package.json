@@ -1,0 +1,35 @@
+{
+  "name": "@aigov/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "aigov": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aigov/adapters-agent": "workspace:*",
+    "@aigov/adapters-anthropic": "workspace:*",
+    "@aigov/adapters-openai": "workspace:*",
+    "@aigov/central-sync": "workspace:*",
+    "@aigov/core": "workspace:*",
+    "@aigov/governance": "workspace:*",
+    "@aigov/router": "workspace:*",
+    "@aigov/schemas": "workspace:*",
+    "@aigov/vault": "workspace:*",
+    "@inquirer/prompts": "^8.8.1",
+    "commander": "^12.1.0"
+  },
+  "devDependencies": {
+    "@aigov/testkit": "workspace:*"
+  }
+}
