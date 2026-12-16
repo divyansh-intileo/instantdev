@@ -5,10 +5,12 @@ import {
   AlertTriangle,
   ArchiveRestore,
   ArrowLeft,
+  CheckCircle2,
   ChevronRight,
   CirclePause,
   CirclePlay,
   FileCode2,
+  GitBranch,
   Pause,
   ShieldCheck,
   Square,
@@ -28,6 +30,28 @@ type TaskEvent = {
   at: string
 }
 
+type WorkPackage = {
+  id: string
+  title: string
+  description?: string
+  ownerRole: string
+  dependsOn: string[]
+  writeScope: string[]
+  acceptanceCriteria: string[]
+  status: string
+}
+
+type TaskPlan = {
+  summary: string
+  goals: string[]
+  acceptanceCriteria: string[]
+  openQuestions: string[]
+  workPackages: WorkPackage[]
+  status: 'draft' | 'approved' | 'rejected'
+  approvedBy?: string
+  approvedAt?: string
+}
+
 type TaskDetailResponse = {
   task: {
     id: string
@@ -35,6 +59,7 @@ type TaskDetailResponse = {
     title: string
     status: Status
     spec?: string
+    plan?: TaskPlan | null
     branch?: string
     lastSeq: number
   }
@@ -54,6 +79,13 @@ export function TaskDetailPage() {
   const [rollbackConfirm, setRollbackConfirm] = useState('')
   const [rollbackError, setRollbackError] = useState('')
   const [rollbackConflict, setRollbackConflict] = useState(false)
+  const [fallbackModel, setFallbackModel] = useState('')
+
+  const modelsQ = useQuery({
+    queryKey: ['models'],
+    queryFn: () =>
+      apiFetch<{ models: Array<{ model: string; provider: string }> }>('/v1/models'),
+  })
 
   const taskQ = useQuery({
     queryKey: ['task', id],
@@ -143,6 +175,29 @@ export function TaskDetailPage() {
     },
   })
 
+  const planMutation = useMutation({
+    mutationFn: (decision: 'approved' | 'rejected') =>
+      apiFetch(`/v1/tasks/${id}/plan/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['task', id] }),
+  })
+
+  const fallbackMutation = useMutation({
+    mutationFn: (toModel: string) =>
+      apiFetch('/v1/models/switch-authorise', {
+        method: 'POST',
+        body: JSON.stringify({
+          taskId: id,
+          fromModel: taskQ.data?.prompts.at(-1)?.modelRef ?? 'current',
+          toModel,
+          reason: 'Human-authorised fallback via Web UI',
+        }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['task', id] }),
+  })
+
   const task = taskQ.data?.task
   const tokensUsed = (usageQ.data?.tokensIn ?? 0) + (usageQ.data?.tokensOut ?? 0)
 
@@ -187,7 +242,7 @@ export function TaskDetailPage() {
       {(task?.status === 'blocked_model_limit' || (!task && taskQ.isError)) && (
         <div className="recovery-banner">
           <AlertTriangle size={19} />
-          <div>
+          <div style={{ flex: 1 }}>
             <strong>{task ? 'Model limit reached' : 'Task continuity unavailable'}</strong>
             <p>
               {task
@@ -195,6 +250,29 @@ export function TaskDetailPage() {
                 : 'The task service is unreachable; live state and recovery actions cannot be confirmed.'}
             </p>
           </div>
+          {task && (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <select
+                value={fallbackModel || modelsQ.data?.models[0]?.model || ''}
+                onChange={(e) => setFallbackModel(e.target.value)}
+              >
+                {(modelsQ.data?.models ?? []).map((m) => (
+                  <option key={m.model} value={m.model}>
+                    {m.model}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="primary"
+                disabled={fallbackMutation.isPending}
+                onClick={() =>
+                  fallbackMutation.mutate(fallbackModel || modelsQ.data?.models[0]?.model || 'gemini-2.5-flash')
+                }
+              >
+                Authorise fallback
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -244,7 +322,14 @@ export function TaskDetailPage() {
               onRollback={(pid) => setRollbackPromptId(pid)}
             />
           )}
-          {tab === 2 && <Plan spec={task?.spec} />}
+          {tab === 2 && (
+            <Plan
+              spec={task?.spec}
+              plan={task?.plan ?? null}
+              onDecide={(decision) => planMutation.mutate(decision)}
+              deciding={planMutation.isPending}
+            />
+          )}
           {tab === 3 && <Trust events={liveEvents} />}
         </div>
       )}
@@ -529,24 +614,133 @@ function Changes({
   )
 }
 
-function Plan({ spec }: { spec?: string }) {
+function Plan({
+  spec,
+  plan,
+  onDecide,
+  deciding,
+}: {
+  spec?: string
+  plan: TaskPlan | null
+  onDecide: (decision: 'approved' | 'rejected') => void
+  deciding: boolean
+}) {
   return (
     <div className="two-column">
       <Card>
         <div className="section-heading">
           <div>
             <p className="eyebrow">Task specification</p>
-            <h2>Plan & acceptance</h2>
+            <h2>
+              Plan & acceptance{' '}
+              {plan && <span className="badge">{plan.status}</span>}
+            </h2>
           </div>
+          {plan?.status === 'draft' && (
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                className="secondary"
+                disabled={deciding}
+                onClick={() => onDecide('rejected')}
+              >
+                Reject
+              </button>
+              <button
+                className="primary"
+                disabled={deciding}
+                onClick={() => onDecide('approved')}
+              >
+                Approve plan
+              </button>
+            </div>
+          )}
         </div>
-        {spec ? <p>{spec}</p> : <EmptyState title="Specification unavailable" />}
+
+        {plan?.summary || spec ? (
+          <p>{plan?.summary ?? spec}</p>
+        ) : (
+          <EmptyState title="Specification unavailable" />
+        )}
+
+        {Boolean(plan?.goals?.length) && (
+          <>
+            <h3 className="subheading">Goals</h3>
+            <ul className="check-list">
+              {plan!.goals.map((g) => (
+                <li key={g}>{g}</li>
+              ))}
+            </ul>
+          </>
+        )}
+
+        <h3 className="subheading">Acceptance criteria</h3>
+        {plan?.acceptanceCriteria?.length ? (
+          <ul className="check-list">
+            {plan.acceptanceCriteria.map((item) => (
+              <li key={item}>
+                <CheckCircle2 size={15} /> {item}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <EmptyState title="No acceptance criteria" />
+        )}
+
+        {Boolean(plan?.openQuestions?.length) && (
+          <>
+            <h3 className="subheading">Open questions</h3>
+            <ul>
+              {plan!.openQuestions.map((q) => (
+                <li key={q}>{q}</li>
+              ))}
+            </ul>
+          </>
+        )}
       </Card>
+
       <Card>
-        <h2>Work packages</h2>
-        <EmptyState
-          title="Work packages pending"
-          detail="Structured work package decomposition will appear here (Week 2 of plan)."
-        />
+        <h2>Work packages ({plan?.workPackages?.length ?? 0})</h2>
+        {plan?.workPackages?.length ? (
+          <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
+            {plan.workPackages.map((wp) => (
+              <div
+                key={wp.id}
+                style={{
+                  border: '1px solid var(--border, #232f45)',
+                  borderRadius: 8,
+                  padding: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>
+                    <code>{wp.id}</code> · {wp.title}
+                  </strong>
+                  <span className="badge">{wp.ownerRole}</span>
+                </div>
+                {wp.description && (
+                  <p className="muted" style={{ margin: '6px 0', fontSize: 13 }}>
+                    {wp.description}
+                  </p>
+                )}
+                {wp.dependsOn.length > 0 && (
+                  <div style={{ fontSize: 12, marginTop: 4 }}>
+                    <GitBranch size={12} /> Depends on: <code>{wp.dependsOn.join(', ')}</code>
+                  </div>
+                )}
+                {wp.writeScope.length > 0 && (
+                  <div style={{ fontSize: 12, marginTop: 4 }}>
+                    Scope: <code>{wp.writeScope.join(', ')}</code>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <EmptyState
+            title="Work packages pending"
+            detail="Run '/plan <request>' in the CLI to generate structured work packages."
+          />
+        )}
       </Card>
     </div>
   )

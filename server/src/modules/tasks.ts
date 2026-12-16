@@ -1,11 +1,15 @@
+import crypto from "node:crypto";
 import { Router } from "express";
 import {
+  ApproveTaskPlanSchema,
+  classifyPromptTaskType,
   CreateTaskSchema,
   ErrorCode,
   formatEventSummary,
   IngestEventsBatchSchema,
   IssueCommandSchema,
   RecordFileChangesSchema,
+  SaveTaskPlanSchema,
   StoreCacheSchema,
   SubmitPromptSchema,
   type PolicyRules,
@@ -123,6 +127,7 @@ export function createTasksRouter(redis: RedisLike): Router {
           payload: { title: task.title },
           prevHash: "GENESIS",
           hash,
+          idempotencyKey: crypto.randomUUID(),
           at,
         });
 
@@ -185,6 +190,7 @@ export function createTasksRouter(redis: RedisLike): Router {
           title: task.title,
           status: task.status,
           spec: task.spec,
+          plan: task.plan ?? null,
           branch: task.branch,
           baseCommit: task.baseCommit,
           lastSeq: task.lastSeq,
@@ -217,6 +223,90 @@ export function createTasksRouter(redis: RedisLike): Router {
   });
 
   router.post(
+    "/tasks/:id/plan",
+    requireAuth,
+    requirePermission("task:run"),
+    validateBody(SaveTaskPlanSchema),
+    async (req, res, next) => {
+      try {
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId });
+        if (!task) throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
+
+        const plan = {
+          ...req.body,
+          status: "draft" as const,
+        };
+        task.plan = plan;
+        task.spec = req.body.summary;
+        task.lastSeq = (task.lastSeq ?? 0) + 1;
+        await task.save();
+
+        const lastEvent = await EventModel.findOne({ orgId: req.auth!.orgId, taskId: task._id })
+          .sort({ seq: -1 })
+          .lean();
+        const prevHash = lastEvent?.hash ?? "GENESIS";
+        const at = new Date();
+        const hash = computeEventHash(prevHash, {
+          taskId: String(task._id),
+          seq: task.lastSeq,
+          type: "plan.created",
+          payload: { stepsCount: String(req.body.workPackages.length) },
+          at: at.toISOString(),
+        });
+        const ev = await EventModel.create({
+          orgId: req.auth!.orgId,
+          taskId: task._id,
+          seq: task.lastSeq,
+          type: "plan.created",
+          actor: { kind: "agent", id: "planner" },
+          payload: { stepsCount: String(req.body.workPackages.length), why: "Generated TaskSpecification & WorkPackages" },
+          prevHash,
+          hash,
+          idempotencyKey: crypto.randomUUID(),
+          at,
+        });
+        await redis.publish(
+          `task:${task._id}`,
+          JSON.stringify({ op: "event", channel: `task:${task._id}`, event: ev })
+        );
+
+        res.status(201).json({ plan });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/tasks/:id/plan/approve",
+    requireAuth,
+    requirePermission("task:control"),
+    validateBody(ApproveTaskPlanSchema),
+    async (req, res, next) => {
+      try {
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId });
+        if (!task) throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
+        if (!task.plan) throw new AppError(404, ErrorCode.NOT_FOUND, "Task has no plan");
+
+        const nextPlan = {
+          ...(task.plan as Record<string, unknown>),
+          status: req.body.decision,
+          approvedBy: req.auth!.userId,
+          approvedAt: new Date().toISOString(),
+        };
+        task.plan = nextPlan;
+        task.status = req.body.decision === "approved" ? "running" : "blocked";
+        task.markModified("plan");
+        await task.save();
+
+        res.json({ plan: nextPlan, taskStatus: task.status });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
     "/tasks/:id/prompts",
     requireAuth,
     requirePermission("task:run"),
@@ -233,13 +323,31 @@ export function createTasksRouter(redis: RedisLike): Router {
         }
 
         const { rules, version } = await resolvePolicy(req.auth!.orgId, String(task.projectId));
-        const selectedModel = req.body.requestedModel ?? rules.allowedModels[0] ?? "claude-sonnet-4-20250514";
-        const isAllowed =
-          rules.allowedModels.includes(selectedModel) ||
+        const isModelAllowed = (m: string) =>
+          rules.allowedModels.includes(m) ||
           rules.allowedModels.includes("*") ||
-          (selectedModel.startsWith("gemini-") && rules.allowedModels.includes("gemini-*")) ||
-          (selectedModel.startsWith("local-") && rules.allowedModels.includes("local-*"));
-        if (!isAllowed) {
+          (m.startsWith("gemini-") && rules.allowedModels.includes("gemini-*")) ||
+          (m.startsWith("local-") && rules.allowedModels.includes("local-*"));
+
+        const filePaths = (req.body.contextManifest ?? []).map((c: { path: string }) => c.path);
+        const classification = classifyPromptTaskType(req.body.textMasked, filePaths);
+        const matchedRule = (rules.taskRoutingRules ?? []).find(
+          (r) => r.taskType === classification.taskType
+        );
+
+        let selectedModel =
+          req.body.requestedModel ?? rules.allowedModels[0] ?? "claude-sonnet-4-20250514";
+        let routingReason = `Using requested/default model within policy v${version}`;
+        let ruleAllowsCache = true;
+
+        if (req.body.autoRoute && matchedRule && isModelAllowed(matchedRule.preferredModel)) {
+          selectedModel = matchedRule.preferredModel;
+          ruleAllowsCache = matchedRule.allowCache;
+          const kw = classification.matchedKeywords.join(", ") || "context";
+          routingReason = `Task type '${classification.taskType}' (${kw}) matched org routing rule`;
+        }
+
+        if (!isModelAllowed(selectedModel)) {
           throw new AppError(
             403,
             ErrorCode.POLICY_DENIED,
@@ -248,7 +356,7 @@ export function createTasksRouter(redis: RedisLike): Router {
         }
 
         let cacheHit: { result: unknown; savedTokens: number } | null = null;
-        if (rules.allowResponseCache && !req.body.noCache) {
+        if (rules.allowResponseCache && ruleAllowsCache && !req.body.noCache) {
           const cached = await ResponseCacheModel.findOne({
             orgId: req.auth!.orgId,
             cacheKey: req.body.cacheKey,
@@ -278,6 +386,8 @@ export function createTasksRouter(redis: RedisLike): Router {
           seq: prompt.seq,
           allowedModels: rules.allowedModels,
           selectedModel,
+          taskType: classification.taskType,
+          routingReason,
           allowedTools: rules.allowedTools,
           writePathAllowlist: rules.writePathAllowlist,
           writePathDenylist: rules.writePathDenylist,

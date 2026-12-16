@@ -27,6 +27,7 @@ import {
   maskSecrets,
   parseAgentActions,
   parseReplLine,
+  parseTaskPlan,
   readOutbox,
   removeSecrets,
   removeTaskWorktree,
@@ -367,5 +368,34 @@ describe("@instantdev/cli", () => {
     expect(failRes.exitCode).toBe(1);
     expect(failRes.outputMasked).not.toContain("ghp_1234567890");
     expect(failRes.outputMasked).toContain("«SECRET_1»");
+  });
+
+  it("parses structured TaskSpecification and WorkPackages from planner output", () => {
+    const raw = [
+      "```json",
+      JSON.stringify({
+        summary: "Implement OTP rate limiting",
+        goals: ["Prevent brute-force OTP resend"],
+        acceptanceCriteria: ["429 returned after 3 resends"],
+        openQuestions: [],
+        workPackages: [
+          {
+            id: "WP-1",
+            title: "Redis sliding window",
+            description: "Add limiter middleware",
+            ownerRole: "backend",
+            dependsOn: [],
+            writeScope: ["server/src/modules/auth.ts"],
+            acceptanceCriteria: ["Integration test passes"],
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const plan = parseTaskPlan(raw, "fallback");
+    expect(plan.summary).toBe("Implement OTP rate limiting");
+    expect(plan.workPackages).toHaveLength(1);
+    expect(plan.workPackages[0]?.id).toBe("WP-1");
   });
 });

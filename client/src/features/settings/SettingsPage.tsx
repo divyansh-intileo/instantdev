@@ -135,14 +135,36 @@ function Devices() {
 function Projects() {
   const qc = useQueryClient()
   const [name, setName] = useState('')
+  const [teamName, setTeamName] = useState('')
+  const [teamBudgetUsd, setTeamBudgetUsd] = useState('100')
+
   const teamsQ = useQuery({
     queryKey: ['teams'],
-    queryFn: () => apiFetch<{ teams: { id: string; name: string }[] }>('/v1/teams'),
+    queryFn: () =>
+      apiFetch<{
+        teams: { id: string; name: string; budget?: { usd: number; tokens: number; period: string } }[]
+      }>('/v1/teams'),
   })
   const projectsQ = useQuery({
     queryKey: ['projects'],
     queryFn: () =>
       apiFetch<{ projects: { id: string; name: string; teamId: string }[] }>('/v1/projects'),
+  })
+
+  const createTeam = useMutation({
+    mutationFn: () =>
+      apiFetch('/v1/teams', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: teamName.trim(),
+          budget: { usd: Number(teamBudgetUsd) || 100, tokens: 1_000_000, period: 'monthly' },
+        }),
+      }),
+    onSuccess: () => {
+      setTeamName('')
+      void qc.invalidateQueries({ queryKey: ['teams'] })
+      void qc.invalidateQueries({ queryKey: ['budgets'] })
+    },
   })
 
   const createProject = useMutation({
@@ -161,47 +183,92 @@ function Projects() {
   })
 
   return (
-    <Card>
-      <div className="section-heading settings-heading">
-        <div>
-          <h2>Projects & teams</h2>
-          <p>Organize repositories and apply separate spend guardrails.</p>
+    <div style={{ display: 'grid', gap: 16 }}>
+      <Card>
+        <div className="section-heading settings-heading">
+          <div>
+            <h2>Teams & budgets</h2>
+            <p>Group members and enforce monthly spend caps.</p>
+          </div>
         </div>
-      </div>
-      <div className="invite-inline">
-        <input
-          placeholder="New project name…"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-        />
-        <button
-          className="primary"
-          disabled={!name.trim() || !teamsQ.data?.teams[0]?.id || createProject.isPending}
-          onClick={() => createProject.mutate()}
-        >
-          <Plus size={14} /> New project
-        </button>
-      </div>
-      {projectsQ.isPending ? (
-        <SkeletonRows />
-      ) : projectsQ.data?.projects.length ? (
+        <div className="invite-inline">
+          <input
+            placeholder="New team name…"
+            value={teamName}
+            onChange={(e) => setTeamName(e.target.value)}
+          />
+          <input
+            type="number"
+            placeholder="USD / mo"
+            value={teamBudgetUsd}
+            onChange={(e) => setTeamBudgetUsd(e.target.value)}
+            style={{ maxWidth: 120 }}
+          />
+          <button
+            className="primary"
+            disabled={!teamName.trim() || createTeam.isPending}
+            onClick={() => createTeam.mutate()}
+          >
+            <Plus size={14} /> New team
+          </button>
+        </div>
         <div className="device-list">
-          {projectsQ.data.projects.map((p) => (
-            <div key={p.id}>
+          {(teamsQ.data?.teams ?? []).map((t) => (
+            <div key={t.id}>
               <span>
-                <strong>{p.name}</strong>
+                <strong>{t.name}</strong>
                 <small>
-                  <code>{p.id}</code>
+                  Budget: ${t.budget?.usd ?? 100}/{t.budget?.period ?? 'monthly'}
                 </small>
               </span>
-              <span className="badge">Active</span>
+              <span className="badge">Team</span>
             </div>
           ))}
         </div>
-      ) : (
-        <EmptyState title="No projects yet" detail="Create your first project above." />
-      )}
-    </Card>
+      </Card>
+
+      <Card>
+        <div className="section-heading settings-heading">
+          <div>
+            <h2>Projects</h2>
+            <p>Organize repositories and apply separate spend guardrails.</p>
+          </div>
+        </div>
+        <div className="invite-inline">
+          <input
+            placeholder="New project name…"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <button
+            className="primary"
+            disabled={!name.trim() || !teamsQ.data?.teams[0]?.id || createProject.isPending}
+            onClick={() => createProject.mutate()}
+          >
+            <Plus size={14} /> New project
+          </button>
+        </div>
+        {projectsQ.isPending ? (
+          <SkeletonRows />
+        ) : projectsQ.data?.projects.length ? (
+          <div className="device-list">
+            {projectsQ.data.projects.map((p) => (
+              <div key={p.id}>
+                <span>
+                  <strong>{p.name}</strong>
+                  <small>
+                    <code>{p.id}</code>
+                  </small>
+                </span>
+                <span className="badge">Active</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <EmptyState title="No projects yet" detail="Create your first project above." />
+        )}
+      </Card>
+    </div>
   )
 }
 
@@ -304,9 +371,36 @@ function Team() {
   )
 }
 
+type RoutingRule = {
+  taskType: string
+  preferredModel: string
+  allowCache: boolean
+  allowLimitFallback: boolean
+}
+
+const TASK_CATEGORIES = [
+  'planning',
+  'frontend',
+  'backend',
+  'bug_fix',
+  'security_audit',
+  'docs',
+  'general',
+] as const
+
 function Routing() {
   const qc = useQueryClient()
   const [newModel, setNewModel] = useState('')
+  const [draftRules, setDraftRules] = useState<Record<string, RoutingRule> | null>(null)
+  const [savedBanner, setSavedBanner] = useState('')
+
+  const modelsQ = useQuery({
+    queryKey: ['models'],
+    queryFn: () =>
+      apiFetch<{ models: Array<{ model: string; provider: string; approved: boolean }> }>(
+        '/v1/models',
+      ),
+  })
 
   const policiesQ = useQuery({
     queryKey: ['policies'],
@@ -319,6 +413,7 @@ function Routing() {
             maxTokensPerPrompt: number
             maxCostUsdPerTask: number
             allowResponseCache: boolean
+            taskRoutingRules?: RoutingRule[]
           }
         }>
       }>('/v1/policies'),
@@ -326,24 +421,74 @@ function Routing() {
 
   const savePolicy = useMutation({
     mutationFn: (rules: Record<string, unknown>) =>
-      apiFetch('/v1/policies', {
+      apiFetch<{ version: number }>('/v1/policies', {
         method: 'PUT',
         body: JSON.stringify({ scope: 'org', rules }),
       }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: (res) => {
+      setSavedBanner(`Saved policy v${res.version}`)
+      void qc.invalidateQueries({ queryKey: ['policies'] })
+    },
   })
 
   const latest = policiesQ.data?.policies[0]
+  const registeredModels = (modelsQ.data?.models ?? []).map((m) => m.model)
+  const selectableModels = Array.from(
+    new Set([
+      ...registeredModels,
+      ...(latest?.rules.allowedModels ?? []).filter((m) => !m.includes('*')),
+    ]),
+  )
+
+  const currentMap: Record<string, RoutingRule> = {}
+  for (const r of latest?.rules.taskRoutingRules ?? []) {
+    currentMap[r.taskType] = r
+  }
+  const activeMap = draftRules ?? currentMap
+
+  const updateRule = (taskType: string, patch: Partial<RoutingRule>) => {
+    setSavedBanner('')
+    const prev = activeMap[taskType] ?? {
+      taskType,
+      preferredModel: '',
+      allowCache: true,
+      allowLimitFallback: taskType !== 'security_audit',
+    }
+    setDraftRules({
+      ...activeMap,
+      [taskType]: { ...prev, ...patch },
+    })
+  }
+
+  const persistRules = () => {
+    if (!latest) return
+    const taskRoutingRules = Object.values(activeMap).filter((r) => Boolean(r.preferredModel))
+    savePolicy.mutate({
+      ...latest.rules,
+      taskRoutingRules,
+    })
+    setDraftRules(null)
+  }
 
   return (
     <Card>
       <div className="section-heading settings-heading">
         <div>
-          <h2>Policies & allowed models</h2>
+          <h2>Policies & task-to-model routing</h2>
           <p>
-            Control which models and wildcards (e.g. <code>gemini-*</code>) are allowed in your org.
+            Allow models and map each prompt task type to a preferred provider model (enabled via{' '}
+            <code>/model auto</code> in CLI).
           </p>
         </div>
+        {latest && (
+          <button
+            className="primary"
+            disabled={savePolicy.isPending}
+            onClick={persistRules}
+          >
+            Save routing rules
+          </button>
+        )}
       </div>
       {latest ? (
         <>
@@ -376,6 +521,45 @@ function Routing() {
               <Plus size={14} /> Allow model
             </button>
           </div>
+
+          <div className="rule-builder" style={{ marginTop: 16 }}>
+            <div className="rule-head">
+              <span>Task type</span>
+              <span>Primary model</span>
+              <span>Cache</span>
+              <span>Limit fallback</span>
+            </div>
+            {TASK_CATEGORIES.map((type) => {
+              const rule = activeMap[type]
+              return (
+                <div className="rule-row" key={type}>
+                  <code>{type}</code>
+                  <select
+                    value={rule?.preferredModel ?? ''}
+                    onChange={(e) => updateRule(type, { preferredModel: e.target.value })}
+                  >
+                    <option value="">Default (no override)</option>
+                    {selectableModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="checkbox"
+                    checked={rule?.allowCache ?? true}
+                    onChange={(e) => updateRule(type, { allowCache: e.target.checked })}
+                  />
+                  <input
+                    type="checkbox"
+                    checked={rule?.allowLimitFallback ?? type !== 'security_audit'}
+                    onChange={(e) => updateRule(type, { allowLimitFallback: e.target.checked })}
+                  />
+                </div>
+              )
+            })}
+          </div>
+          {savedBanner && <p className="muted" style={{ marginTop: 10 }}>{savedBanner}</p>}
         </>
       ) : (
         <EmptyState title="Policies unavailable" />

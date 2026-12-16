@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   BarChart3,
@@ -43,6 +43,7 @@ export function Shell() {
   const location = useLocation()
   const navigate = useNavigate()
   const qc = useQueryClient()
+  const isFetching = useIsFetching()
 
   const meQ = useQuery({
     queryKey: ['me'],
@@ -170,6 +171,7 @@ export function Shell() {
 
       {mobileOpen && <button className="scrim" onClick={() => setMobileOpen(false)} aria-label="Close menu" />}
       <div className="main-column">
+        {isFetching > 0 && <div className="top-loader" aria-hidden="true" />}
         <header className="topbar">
           <button className="mobile-menu" onClick={() => setMobileOpen(true)} aria-label="Open menu"><Menu size={19} /></button>
           <div className="environment"><span /> Production control plane</div>

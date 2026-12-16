@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { PolicyRulesSchema } from "./org.js";
+import { PolicyRulesSchema, TaskCategorySchema } from "./org.js";
 
 export const TaskStatusSchema = z.enum([
   "queued",
@@ -75,6 +75,7 @@ export const SubmitPromptSchema = z
     cacheKey: z.string().min(16),
     repoTreeHash: z.string().min(16),
     requestedModel: z.string().optional(),
+    autoRoute: z.boolean().default(false),
     noCache: z.boolean().default(false),
     contextManifest: z.array(ContextManifestEntrySchema).default([]),
     estimatedFullContextTokens: z.number().int().nonnegative().default(0),
@@ -88,6 +89,8 @@ export const ExecutionContractSchema = z.object({
   seq: z.number().int().positive(),
   allowedModels: z.array(z.string()),
   selectedModel: z.string(),
+  taskType: TaskCategorySchema.optional(),
+  routingReason: z.string().optional(),
   allowedTools: z.array(z.string()),
   writePathAllowlist: z.array(z.string()),
   writePathDenylist: z.array(z.string()),
@@ -231,6 +234,48 @@ export const ContinuationPackSchema = z.object({
 });
 
 export type ContinuationPack = z.infer<typeof ContinuationPackSchema>;
+
+export const WorkPackageSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().default(""),
+  ownerRole: z.string().default("developer"),
+  dependsOn: z.array(z.string()).default([]),
+  writeScope: z.array(z.string()).default([]),
+  acceptanceCriteria: z.array(z.string()).default([]),
+  status: z.enum(["pending", "in_progress", "verified", "failed"]).default("pending"),
+});
+
+export const TaskPlanSchema = z.object({
+  summary: z.string().min(1),
+  goals: z.array(z.string()).default([]),
+  acceptanceCriteria: z.array(z.string()).default([]),
+  openQuestions: z.array(z.string()).default([]),
+  workPackages: z.array(WorkPackageSchema).default([]),
+  status: z.enum(["draft", "approved", "rejected"]).default("draft"),
+  approvedBy: z.string().optional(),
+  approvedAt: z.string().optional(),
+});
+
+export const SaveTaskPlanSchema = z
+  .object({
+    summary: z.string().min(1),
+    goals: z.array(z.string()).default([]),
+    acceptanceCriteria: z.array(z.string()).default([]),
+    openQuestions: z.array(z.string()).default([]),
+    workPackages: z.array(WorkPackageSchema).default([]),
+  })
+  .strict();
+
+export const ApproveTaskPlanSchema = z
+  .object({
+    decision: z.enum(["approved", "rejected"]),
+    note: z.string().max(500).optional(),
+  })
+  .strict();
+
+export type WorkPackage = z.infer<typeof WorkPackageSchema>;
+export type TaskPlan = z.infer<typeof TaskPlanSchema>;
 
 /**
  * Plain-language timeline renderer for Section 4 (17): "Show what the AI is doing".

@@ -16,6 +16,7 @@ import {
 import { clearOutbox, readOutbox } from "../core/outbox.js";
 import { confirmSecretHandling, connectProviderInteractive, printProviderStatus } from "../core/connect.js";
 import { rollbackPromptCommit } from "../core/git.js";
+import { generateAndSaveTaskPlan } from "../core/planner.js";
 import { discoverProviderModels } from "../core/providers.js";
 import { startInteractiveShell } from "../core/repl.js";
 import { printStep } from "../core/ui.js";
@@ -179,6 +180,26 @@ program
       policyVersion: 1,
     });
     console.log(`Linked repo to project ${projectId}`);
+  });
+
+program
+  .command("plan <request>")
+  .description("Generate TaskSpecification & WorkPackages for human approval")
+  .option("--model <m>", "Model ID")
+  .action(async (requestText: string, opts: { model?: string }) => {
+    const link = await readProjectLink(process.cwd());
+    if (!link) {
+      console.error("Repo not linked. Run: instantdev init");
+      process.exit(EXIT_GENERIC);
+    }
+    const cfg = await loadConfig();
+    const { taskId, plan } = await generateAndSaveTaskPlan({
+      cwd: process.cwd(),
+      projectId: link.projectId,
+      requestText,
+      model: opts.model ?? cfg.defaultModel,
+    });
+    console.log(JSON.stringify({ taskId, plan }, null, 2));
   });
 
 program

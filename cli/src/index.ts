@@ -9,6 +9,7 @@ export * from "./core/git.js";
 export * from "./core/guardrails.js";
 export * from "./core/masking.js";
 export * from "./core/outbox.js";
+export * from "./core/planner.js";
 export * from "./core/providers.js";
 export * from "./core/repl.js";
 export * from "./core/runner.js";

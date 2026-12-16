@@ -5,8 +5,9 @@ import { apiRequest } from "./api.js";
 import { clearTokens, loadConfig, loadTokens, saveConfig, saveTokens } from "./auth.js";
 import { confirmSecretHandling, connectProviderInteractive, printProviderStatus } from "./connect.js";
 import { RollingHistoryManager } from "./context.js";
-import { discoverProviderModels } from "./providers.js";
 import { rollbackPromptCommit } from "./git.js";
+import { generateAndSaveTaskPlan } from "./planner.js";
+import { discoverProviderModels } from "./providers.js";
 import {
   emitTaskEvent,
   EXIT_MODEL_LIMIT,
@@ -42,6 +43,7 @@ Interactive InstantDev CLI
 Type any prompt directly to run it on the linked repo (context & memory persist across prompts and /model switches):
   /help                 Show this help
   /new                  Start a new task & clear session context
+  /plan <request>       Generate TaskSpecification & WorkPackages for approval
   /login                Authenticate this device via browser approval
   /whoami               Show current user, org, and device
   /init [projectName]   Link current directory to an InstantDev project
@@ -110,6 +112,7 @@ async function runDeviceLoginFlow(): Promise<void> {
 const SLASH_COMMANDS = [
   "/help",
   "/new",
+  "/plan",
   "/login",
   "/logout",
   "/whoami",
@@ -135,6 +138,7 @@ function slashCompleter(line: string): [string[], string] {
 export async function startInteractiveShell(opts: { model?: string } = {}): Promise<void> {
   const cfg = await loadConfig();
   let activeModel = opts.model ?? cfg.defaultModel;
+  let autoRoute = false;
   let sessionTaskId: string | undefined;
   let sessionWorktreeDir: string | undefined;
   let history = new RollingHistoryManager(4);
@@ -183,6 +187,53 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
               pendingRolloverSavedTokens = 0;
               console.log("Started a fresh task session.");
               break;
+            case "plan": {
+              if (!tokens) {
+                console.log("Not logged in. Run /login first.");
+                break;
+              }
+              const link = await readProjectLink(process.cwd());
+              if (!link) {
+                console.log("Repo not linked. Run /init first.");
+                break;
+              }
+              const reqText = parsed.args.join(" ").trim();
+              if (!reqText) {
+                console.log("Usage: /plan <natural language request>");
+                break;
+              }
+              const planSpinner = startSpinner(`Generating plan (${activeModel})`);
+              try {
+                const { taskId, plan } = await generateAndSaveTaskPlan({
+                  cwd: process.cwd(),
+                  projectId: link.projectId,
+                  requestText: reqText,
+                  model: activeModel,
+                  ...(sessionTaskId ? { taskId: sessionTaskId } : {}),
+                });
+                planSpinner.stop();
+                sessionTaskId = taskId;
+                console.log(c.indigo(`\n◆ Plan for task ${taskId.slice(-8)}`));
+                console.log(plan.summary);
+                for (const wp of plan.workPackages) {
+                  console.log(`  • ${c.cyan(wp.id)} [${wp.ownerRole}] ${wp.title}`);
+                }
+                const ans = (await rl.question(c.bold("Approve this plan? (Y/n): "))).trim().toLowerCase();
+                const decision = ans === "n" || ans === "no" ? "rejected" : "approved";
+                await apiRequest(`/v1/tasks/${taskId}/plan/approve`, {
+                  method: "POST",
+                  body: { decision },
+                });
+                console.log(
+                  decision === "approved"
+                    ? c.green("✓ Plan approved — type prompts to execute.")
+                    : c.yellow("Plan rejected.")
+                );
+              } finally {
+                planSpinner.stop();
+              }
+              break;
+            }
             case "login":
               await runDeviceLoginFlow();
               break;
@@ -237,7 +288,11 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
               break;
             }
             case "model":
-              if (parsed.args[0]) {
+              if (parsed.args[0] === "auto") {
+                autoRoute = true;
+                console.log(c.green("✓ Enabled policy-based auto model routing (/model <id> to pin)"));
+              } else if (parsed.args[0]) {
+                autoRoute = false;
                 const nextModel = parsed.args[0];
                 if (sessionTaskId && nextModel !== activeModel) {
                   const roll = history.rolloverForModelSwitch(sessionTaskId, nextModel);
@@ -406,6 +461,7 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
             ...(sessionTaskId ? { taskId: sessionTaskId } : {}),
             ...(sessionWorktreeDir ? { worktreeDir: sessionWorktreeDir } : {}),
             model: activeModel,
+            autoRoute,
             history,
             pendingRolloverSavedTokens,
             maskingMode,
@@ -451,9 +507,10 @@ export async function startInteractiveShell(opts: { model?: string } = {}): Prom
           }
         }
 
+        if (res.selectedModel) activeModel = res.selectedModel;
         if (res.responseText) {
           printResponseCard({
-            model: activeModel,
+            model: res.selectedModel ?? activeModel,
             text: res.responseText,
             ...(res.taskId ? { taskId: res.taskId } : {}),
             exitCode: res.exitCode,

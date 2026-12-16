@@ -171,6 +171,7 @@ const TaskSchema = new Schema(
     title: { type: String, required: true },
     status: { type: String, default: "queued" },
     spec: { type: String, default: "" },
+    plan: { type: Schema.Types.Mixed },
     branch: { type: String },
     baseCommit: { type: String },
     runner: {

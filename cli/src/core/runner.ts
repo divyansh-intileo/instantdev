@@ -96,6 +96,7 @@ export async function runPromptTask(params: {
   taskId?: string;
   worktreeDir?: string;
   model?: string;
+  autoRoute?: boolean;
   noCache?: boolean;
   contextFiles?: string[];
   adapter?: ProviderAdapter;
@@ -115,6 +116,7 @@ export async function runPromptTask(params: {
   worktreeDir?: string;
   branch?: string;
   promptId?: string;
+  selectedModel?: string;
   responseText?: string;
   errorMessage?: string;
   fromCache?: boolean;
@@ -263,6 +265,7 @@ export async function runPromptTask(params: {
       cacheKey,
       repoTreeHash,
       requestedModel: params.model,
+      autoRoute: Boolean(params.autoRoute),
       noCache: Boolean(params.noCache),
       contextManifest: manifest,
       estimatedFullContextTokens: totalTokens,
@@ -306,16 +309,35 @@ export async function runPromptTask(params: {
     };
   }
 
+  let rolloverSaved = pendingRolloverSaved;
+  let activeHistCtx = histCtx;
+
+  if (params.model && contract.selectedModel !== params.model && params.history) {
+    const roll = params.history.rolloverForModelSwitch(taskId, contract.selectedModel);
+    rolloverSaved += roll.savedTokens;
+    activeHistCtx = params.history.getContextForPrompt();
+    params.onStep?.({
+      kind: "info",
+      message: `Auto-switched model → ${contract.selectedModel}`,
+      detail: contract.routingReason ?? "Matched org routing policy",
+    });
+    await emitTaskEvent(taskId, "model.switched", "router", {
+      toModel: contract.selectedModel,
+      reason: contract.routingReason ?? "Prompt-based policy routing",
+    });
+  } else {
+    params.onStep?.({
+      kind: "info",
+      message: `Model: ${contract.selectedModel}`,
+      detail: contract.routingReason ?? `(policy v${contract.policyVersion})`,
+    });
+    await emitTaskEvent(taskId, "model.selected", "runner", {
+      model: contract.selectedModel,
+      why: contract.routingReason ?? `Selected within policy v${contract.policyVersion}`,
+    });
+  }
+
   const adapter = params.adapter ?? selectProviderAdapter(contract.selectedModel);
-  params.onStep?.({
-    kind: "info",
-    message: `Model: ${contract.selectedModel}`,
-    detail: `(policy v${contract.policyVersion})`,
-  });
-  await emitTaskEvent(taskId, "model.selected", "runner", {
-    model: contract.selectedModel,
-    why: `Selected within policy v${contract.policyVersion}`,
-  });
 
   if (workspacePruningSaved > 0) {
     params.onStep?.({
@@ -338,7 +360,7 @@ export async function runPromptTask(params: {
 
   const combinedSystemContext = [
     wsCtx.workspaceContext,
-    histCtx.systemContext,
+    activeHistCtx.systemContext,
     inGitRepo || wsCtx.selectedFiles.length > 0 ? STRUCTURED_ACTION_INSTRUCTION : "",
   ]
     .filter(Boolean)
@@ -349,7 +371,7 @@ export async function runPromptTask(params: {
       model: contract.selectedModel,
       promptMasked: masked,
       ...(combinedSystemContext ? { contextSummary: combinedSystemContext } : {}),
-      ...(histCtx.recentTurns.length ? { recentTurns: histCtx.recentTurns } : {}),
+      ...(activeHistCtx.recentTurns.length ? { recentTurns: activeHistCtx.recentTurns } : {}),
     });
 
     const tokensUsed = result.tokensIn + result.tokensOut;
@@ -435,7 +457,6 @@ export async function runPromptTask(params: {
     const displayText = parsedActions.cleanText || result.text;
     params.history?.recordTurn(masked, displayText, tokensUsed);
 
-    let rolloverSaved = pendingRolloverSaved;
     if (params.history) {
       const rollover = params.history.checkAndRollover(
         taskId,
@@ -619,6 +640,7 @@ export async function runPromptTask(params: {
       ...(activeWorktreeDir ? { worktreeDir: activeWorktreeDir } : {}),
       ...(activeBranch ? { branch: activeBranch } : {}),
       promptId: contract.promptId,
+      selectedModel: contract.selectedModel,
       ...(verifyPassed
         ? { responseText: unmaskSecrets(displayText, placeholders) }
         : { errorMessage: verifySummary }),

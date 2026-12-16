@@ -309,6 +309,67 @@ describe("@instantdev/server integration", () => {
     expect(taskUsage.status).toBe(200);
     expect(taskUsage.body.savedTokens).toBe(270);
 
+    // 6c. Policy-based prompt routing (autoRoute)
+    const policyPut = await webAgent
+      .put("/v1/policies")
+      .set("X-CSRF", csrf)
+      .send({
+        scope: "org",
+        rules: {
+          allowedModels: ["claude-sonnet-4-20250514", "gemini-3.8-flash", "local-llama3"],
+          taskRoutingRules: [
+            { taskType: "frontend", preferredModel: "gemini-3.8-flash", allowCache: true },
+            { taskType: "security_audit", preferredModel: "claude-sonnet-4-20250514", allowCache: false },
+          ],
+        },
+      });
+    expect(policyPut.status).toBe(200);
+
+    const routedFrontend = await request(baseUrl)
+      .post(`/v1/tasks/${taskId}/prompts`)
+      .set("Authorization", `Bearer ${cliToken}`)
+      .send({
+        textMasked: "update React dashboard modal CSS",
+        promptHash: "f".repeat(32),
+        cacheKey: "g".repeat(32),
+        repoTreeHash: "c".repeat(32),
+        autoRoute: true,
+      });
+    expect(routedFrontend.status).toBe(201);
+    expect(routedFrontend.body.taskType).toBe("frontend");
+    expect(routedFrontend.body.selectedModel).toBe("gemini-3.8-flash");
+    expect(routedFrontend.body.routingReason).toContain("frontend");
+
+    // 6d. Task plan creation & human approval
+    const planCreate = await request(baseUrl)
+      .post(`/v1/tasks/${taskId}/plan`)
+      .set("Authorization", `Bearer ${cliToken}`)
+      .send({
+        summary: "Add OTP resend limit",
+        goals: ["Prevent abuse"],
+        acceptanceCriteria: ["429 after 3 tries"],
+        openQuestions: [],
+        workPackages: [
+          {
+            id: "WP-1",
+            title: "Add Redis rate limiter",
+            ownerRole: "backend",
+            dependsOn: [],
+            writeScope: ["server/src/modules/auth.ts"],
+            acceptanceCriteria: ["Passes vitest"],
+          },
+        ],
+      });
+    expect(planCreate.status).toBe(201);
+    expect(planCreate.body.plan.status).toBe("draft");
+
+    const planApprove = await webAgent
+      .post(`/v1/tasks/${taskId}/plan/approve`)
+      .set("X-CSRF", csrf)
+      .send({ decision: "approved" });
+    expect(planApprove.status).toBe(200);
+    expect(planApprove.body.plan.status).toBe("approved");
+
     // 7. Revoke device -> CLI bearer gets 401 AUTH_DEVICE_REVOKED
     const revRes = await webAgent
       .delete(`/v1/devices/${deviceId}`)
