@@ -210,7 +210,11 @@ program
   .option("--model <m>", "Model ID")
   .option("--no-cache", "Bypass response cache")
   .option("--detach", "Run in background")
-  .action(async (prompt: string, opts: { model?: string; cache: boolean; detach?: boolean }) => {
+  .option("--agent", "Use the iterative Claude coding agent in a task worktree")
+  .option("--verification-image <image>", "Run agent verification in a trusted local Docker image")
+  .action(async (prompt: string, opts: { model?: string; cache: boolean; detach?: boolean; agent?: boolean; verificationImage?: string }) => {
+    if (opts.agent && opts.detach) throw new Error("Agent mode runs in the foreground.");
+    if (opts.verificationImage && !opts.agent) throw new Error("--verification-image requires --agent.");
     const link = await readProjectLink(process.cwd());
     if (!link) {
       console.error("Repo not linked. Run: instantdev init");
@@ -221,18 +225,26 @@ program
       console.log("Prompt cancelled.");
       process.exit(EXIT_OK);
     }
+    const cancellation = new AbortController();
+    const cancel = () => cancellation.abort(new Error("Agent cancelled by Ctrl-C."));
+    if (opts.agent) process.on("SIGINT", cancel);
     const res = await runPromptTask({
       cwd: process.cwd(),
       projectId: link.projectId,
       promptText: prompt,
       ...(opts.model ? { model: opts.model } : {}),
       noCache: !opts.cache,
+      ...(opts.agent ? { agent: {
+        signal: cancellation.signal,
+        ...(opts.verificationImage ? { verificationImage: opts.verificationImage } : {}),
+      } } : {}),
       maskingMode,
       onStep: (s) => printStep(s.kind, s.message, s.detail),
       ...(process.stdin.isTTY
         ? {
             onApprovalPrompt: async (question: string, signal: AbortSignal) => {
               const rl = readline.createInterface({ input, output, terminal: true });
+              if (opts.agent) rl.on("SIGINT", cancel);
               try {
                 const ans = await rl.question(`⚠ ${question}`, { signal }).catch(() => "n");
                 return ans.trim().toLowerCase() === "y" || ans.trim().toLowerCase() === "yes";
@@ -242,7 +254,17 @@ program
             },
           }
         : {}),
+    }).catch((err: unknown) => {
+      if (cancellation.signal.aborted) {
+        console.error("Agent cancelled.");
+        process.exit(130);
+      }
+      throw err;
+    }).finally(() => {
+      if (opts.agent) process.off("SIGINT", cancel);
     });
+    if (opts.agent && res.taskId) console.log(`Task: ${res.taskId}`);
+    if (opts.agent && res.worktreeDir) console.log(`Task worktree: ${res.worktreeDir}`);
     if (res.responseText) console.log(res.responseText);
     if (res.errorMessage) console.error(`Error: ${res.errorMessage}`);
     process.exit(res.exitCode);

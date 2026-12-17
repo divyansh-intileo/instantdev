@@ -12,7 +12,7 @@ export class ApiError extends Error {
 
 export async function apiRequest<T = unknown>(
   path: string,
-  opts: { method?: string; body?: unknown; auth?: boolean } = {}
+  opts: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal } = {}
 ): Promise<T> {
   const cfg = await loadConfig();
   const url = `${cfg.apiUrl.replace(/\/$/, "")}${path}`;
@@ -28,12 +28,14 @@ export async function apiRequest<T = unknown>(
   let res = await fetch(url, {
     method: opts.method ?? "GET",
     headers,
+    ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
   });
 
   if (res.status === 401 && tokens?.refreshToken) {
     const refRes = await fetch(`${cfg.apiUrl.replace(/\/$/, "")}/v1/auth/refresh`, {
       method: "POST",
+      ...(opts.signal ? { signal: opts.signal } : {}),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ refreshToken: tokens.refreshToken }),
     });
@@ -45,6 +47,7 @@ export async function apiRequest<T = unknown>(
       res = await fetch(url, {
         method: opts.method ?? "GET",
         headers,
+        ...(opts.signal ? { signal: opts.signal } : {}),
         ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
       });
     }

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import { promisify } from "node:util";
 import { maskSecrets } from "./masking.js";
 
@@ -49,7 +50,8 @@ export async function createTaskWorktree(
   cwd: string,
   taskId: string,
   slug: string,
-  worktreeDir: string
+  worktreeDir: string,
+  options: { disableHooks?: boolean } = {},
 ): Promise<{ branch: string; baseCommit: string; worktreeDir: string }> {
   const cleanSlug =
     slug
@@ -60,7 +62,7 @@ export async function createTaskWorktree(
   const branch = `instantdev/${taskId.slice(-8)}-${cleanSlug}`;
   const baseCommit = await getHeadCommit(cwd);
   await fs.mkdir(path.dirname(worktreeDir), { recursive: true });
-  await git(cwd, ["worktree", "add", "-b", branch, worktreeDir, "HEAD"]);
+  await git(cwd, [...(options.disableHooks ? ["-c", "core.hooksPath=" + os.devNull] : []), "worktree", "add", "-b", branch, worktreeDir, "HEAD"]);
   return { branch, baseCommit, worktreeDir };
 }
 
@@ -129,13 +131,14 @@ export async function diffPatchByFile(
 export async function commitWithPromptTrailer(
   cwd: string,
   message: string,
-  promptId: string
+  promptId: string,
+  options: { disableHooks?: boolean } = {},
 ): Promise<string | null> {
   const dirty = await isWorkingTreeDirty(cwd);
   if (!dirty) return null;
   await git(cwd, ["add", "-A"]);
   const subject = message.replace(/\s+/g, " ").trim().slice(0, 72) || "InstantDev prompt update";
-  await git(cwd, ["commit", "-m", `${subject}\n\nInstantDev-Prompt: ${promptId}`]);
+  await git(cwd, [...(options.disableHooks ? ["-c", "core.hooksPath=" + os.devNull] : []), "commit", "-m", `${subject}\n\nInstantDev-Prompt: ${promptId}`]);
   return getHeadCommit(cwd);
 }
 

@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ExecutionContract } from "@instantdev/shared";
 import { apiRequest } from "./api.js";
+import { AgentBudgetError, type AgentUsage } from "./agent/loop.js";
+import { runToolTask } from "./agent/task.js";
 import { classifyRisk, waitForApprovalDecision } from "./approvals.js";
 import { getInstantDevHome } from "./auth.js";
 import { computeCacheKey, getLocalCache, setLocalCache } from "./cache.js";
@@ -60,7 +62,8 @@ export async function emitTaskEvent(
   taskId: string,
   type: string,
   actorId: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<void> {
   const item = {
     taskId,
@@ -73,6 +76,7 @@ export async function emitTaskEvent(
   try {
     await apiRequest(`/v1/tasks/${taskId}/events`, {
       method: "POST",
+      ...(signal ? { signal } : {}),
       body: {
         events: [
           {
@@ -99,6 +103,7 @@ export async function runPromptTask(params: {
   model?: string;
   autoRoute?: boolean;
   noCache?: boolean;
+  agent?: { signal: AbortSignal; verificationImage?: string };
   contextFiles?: string[];
   adapter?: ProviderAdapter;
   history?: RollingHistoryManager;
@@ -124,6 +129,16 @@ export async function runPromptTask(params: {
   tokensUsed?: number;
   tokensSaved?: number;
 }> {
+  const agent = params.agent;
+  if (agent && (params.taskId || params.worktreeDir || params.contextFiles?.length)) {
+    throw new Error("Agent mode starts a new Git task and discovers context in its worktree.");
+  }
+  const controller = new AbortController();
+  const agentSignal = agent
+    ? AbortSignal.any([agent.signal, controller.signal, AbortSignal.timeout(10 * 60_000)])
+    : undefined;
+  const noCache = Boolean(agent || params.noCache);
+  agentSignal?.throwIfAborted();
   const mode = params.maskingMode ?? "mask";
   let masked = params.promptText;
   let count = 0;
@@ -140,7 +155,10 @@ export async function runPromptTask(params: {
   }
   const promptHash = crypto.createHash("sha256").update(masked).digest("hex");
   const repoTreeHash = await getTreeHash(params.cwd);
-  const wsCtx = params.contextFiles?.length
+  const wsCtx = agent
+    ? { manifest: [], manifestHash: "agent-context", estimatedFullTokens: 0, sentTokens: 0,
+        workspaceContext: "", selectedFiles: [], pruningSavedTokens: 0 }
+    : params.contextFiles?.length
     ? {
         ...(await buildContextManifest(params.cwd, params.contextFiles)),
         workspaceContext: "",
@@ -172,7 +190,7 @@ export async function runPromptTask(params: {
     policyVersion: 1,
   });
 
-  if (!params.noCache) {
+  if (!noCache) {
     const localHit = await getLocalCache(cacheKey);
     if (localHit) {
       params.onStep?.({
@@ -201,6 +219,9 @@ export async function runPromptTask(params: {
   let activeBranch: string | undefined;
   const inGitRepo = await isGitRepo(params.cwd);
 
+  if (agent && !inGitRepo) {
+    return { exitCode: EXIT_GENERIC, errorMessage: "Agent mode requires a Git checkout." };
+  }
   if (!taskId) {
     let baseCommit: string | undefined;
     if (inGitRepo) {
@@ -217,6 +238,7 @@ export async function runPromptTask(params: {
     try {
       const created = await apiRequest<{ id: string }>("/v1/tasks", {
         method: "POST",
+        ...(agentSignal ? { signal: agentSignal } : {}),
         body: {
           projectId: params.projectId,
           title: masked.slice(0, 120),
@@ -226,7 +248,7 @@ export async function runPromptTask(params: {
       });
       taskId = created.id;
 
-      if (inGitRepo && !activeWorktreeDir) {
+      if (!agent && inGitRepo && !activeWorktreeDir) {
         const wtPath = path.join(getInstantDevHome(), "worktrees", taskId);
         const wt = await createTaskWorktree(params.cwd, taskId, masked, wtPath).catch(() => null);
         if (wt) {
@@ -240,6 +262,7 @@ export async function runPromptTask(params: {
         }
       }
     } catch (err) {
+      agentSignal?.throwIfAborted();
       await enqueueOutbox({
         taskId: "offline",
         type: "task.created",
@@ -261,15 +284,21 @@ export async function runPromptTask(params: {
 
   let leaseFence: number | undefined;
   const sendHeartbeat = async () => {
+    if (agentSignal?.aborted) return;
     try {
-      const hb = await apiRequest<{ fence: number }>(`/v1/tasks/${taskId}/lease/heartbeat`, {
+      const hb = await apiRequest<{ fence: number; status: string }>(`/v1/tasks/${taskId}/lease/heartbeat`, {
         method: "POST",
         body: { ...(leaseFence !== undefined ? { fence: leaseFence } : {}), ttlSeconds: 45 },
+        ...(agentSignal ? { signal: AbortSignal.any([agentSignal, AbortSignal.timeout(8_000)]) } : {}),
       });
       leaseFence = hb.fence;
-      await registerDaemonLease(taskId!, hb.fence).catch(() => {});
+      if (agent && ["cancelled", "paused"].includes(hb.status)) {
+        controller.abort(new Error(`Task was ${hb.status} on the server.`));
+      }
+      if (!agent) await registerDaemonLease(taskId!, hb.fence).catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (agent) controller.abort(new Error("Could not obtain or renew the task lease."));
       if (msg.includes("409") || msg.includes("fenced")) {
         params.onStep?.({
           kind: "warn",
@@ -284,16 +313,19 @@ export async function runPromptTask(params: {
     }
   };
   await sendHeartbeat();
+  let heartbeat: Promise<void> | undefined;
   const heartbeatTimer = setInterval(() => {
-    void sendHeartbeat();
+    if (!heartbeat) heartbeat = sendHeartbeat().finally(() => { heartbeat = undefined; });
   }, 15_000);
   heartbeatTimer.unref();
 
   try {
+  agentSignal?.throwIfAborted();
   const workDir = activeWorktreeDir ?? params.cwd;
 
   const contract = await apiRequest<ExecutionContract>(`/v1/tasks/${taskId}/prompts`, {
     method: "POST",
+    ...(agentSignal ? { signal: agentSignal } : {}),
     body: {
       textMasked: masked,
       secretsMaskedCount: count,
@@ -302,7 +334,7 @@ export async function runPromptTask(params: {
       repoTreeHash,
       requestedModel: params.model,
       autoRoute: Boolean(params.autoRoute),
-      noCache: Boolean(params.noCache),
+      noCache,
       contextManifest: manifest,
       estimatedFullContextTokens: totalTokens,
       sentContextTokens: sentTokens,
@@ -360,7 +392,7 @@ export async function runPromptTask(params: {
     await emitTaskEvent(taskId, "model.switched", "router", {
       toModel: contract.selectedModel,
       reason: contract.routingReason ?? "Prompt-based policy routing",
-    });
+    }, agentSignal ? AbortSignal.any([agentSignal, AbortSignal.timeout(5000)]) : undefined);
   } else {
     params.onStep?.({
       kind: "info",
@@ -370,10 +402,102 @@ export async function runPromptTask(params: {
     await emitTaskEvent(taskId, "model.selected", "runner", {
       model: contract.selectedModel,
       why: contract.routingReason ?? `Selected within policy v${contract.policyVersion}`,
-    });
+    }, agentSignal ? AbortSignal.any([agentSignal, AbortSignal.timeout(5000)]) : undefined);
   }
 
   const adapter = params.adapter ?? selectProviderAdapter(contract.selectedModel);
+
+  if (agent && agentSignal) {
+    const usage: AgentUsage = { in: 0, out: 0, cached: 0 };
+    const send = (type: string, payload: Record<string, unknown>) =>
+      emitTaskEvent(taskId, type, adapter.name, payload, AbortSignal.timeout(5000));
+    try {
+      if (!adapter.turn) throw new Error("Agent mode requires a tool-capable Claude model.");
+      if (contract.cacheHit) throw new Error("Agent mode requires a fresh execution contract.");
+      agentSignal.throwIfAborted();
+      const wtPath = path.join(getInstantDevHome(), "worktrees", taskId);
+      const wt = await createTaskWorktree(params.cwd, taskId, masked, wtPath, { disableHooks: true });
+      activeWorktreeDir = wt.worktreeDir;
+      activeBranch = wt.branch;
+      params.onStep?.({ kind: "info", message: "Worktree ready", detail: wt.branch });
+      const outcome = await runToolTask({
+        adapter: { turn: adapter.turn.bind(adapter) },
+        contract,
+        root: wt.worktreeDir,
+        prompt: masked,
+        history: [activeHistCtx.systemContext, ...activeHistCtx.recentTurns.map(
+          (turn) => `User: ${turn.user}\nAssistant: ${turn.assistant}`
+        )].filter(Boolean).join("\n\n"),
+        usage,
+        signal: agentSignal,
+        ...(agent.verificationImage ? { image: agent.verificationImage } : {}),
+        step: (kind, message) => params.onStep?.({ kind, message }),
+        event: send,
+        ...(params.onApprovalPrompt ? { requestApproval: params.onApprovalPrompt } : {}),
+      });
+
+      agentSignal.throwIfAborted();
+      if (outcome.changed) {
+        const changes = await diffStatsSince(wt.worktreeDir);
+        const patches = await diffPatchByFile(wt.worktreeDir);
+        await apiRequest(`/v1/tasks/${taskId}/changes`, {
+          method: "POST",
+          signal: agentSignal,
+          body: {
+            changes: changes.map((change) => ({
+              ...change,
+              promptId: contract.promptId,
+              ...(patches.has(change.path) ? { diffRef: patches.get(change.path) } : {}),
+            })),
+          },
+        });
+        agentSignal.throwIfAborted();
+        if (outcome.status === "verified") {
+          await commitWithPromptTrailer(wt.worktreeDir, masked, contract.promptId, { disableHooks: true });
+        }
+      }
+      await send("verify.result", { status: outcome.status, summary: outcome.summary });
+      await send("prompt.completed", { promptId: contract.promptId });
+      const tokensUsed = usage.in + usage.out + usage.cached;
+      params.history?.recordTurn(masked, outcome.text, tokensUsed);
+      params.onStep?.({ kind: outcome.status === "verified" ? "verify" : "warn", message: outcome.summary });
+      return {
+        exitCode: outcome.status === "verified" ? EXIT_OK : EXIT_VERIFY_FAILED,
+        taskId,
+        promptId: contract.promptId,
+        selectedModel: contract.selectedModel,
+        worktreeDir: wt.worktreeDir,
+        branch: wt.branch,
+        responseText: outcome.text,
+        tokensUsed,
+      };
+    } catch (err) {
+      const errorMessage = maskSecrets(err instanceof Error ? err.message : String(err)).masked;
+      const cancelled = agent.signal.aborted || String(agentSignal.reason).includes("Task was cancelled");
+      const modelLimit = !agentSignal.aborted && (err instanceof ModelLimitError || adapter.detectLimit(err));
+      if (cancelled) await send("task.cancelled", { reason: errorMessage });
+      else if (modelLimit) await send("limit.hit", { model: contract.selectedModel });
+      else if (!agentSignal.aborted || agentSignal.reason?.name === "TimeoutError") {
+        await send("verify.result", { status: err instanceof AgentBudgetError ? "blocked" : "failed", summary: errorMessage });
+      }
+      return {
+        exitCode: cancelled ? 130 : modelLimit ? EXIT_MODEL_LIMIT : EXIT_GENERIC,
+        errorMessage,
+        taskId,
+        promptId: contract.promptId,
+        ...(activeWorktreeDir ? { worktreeDir: activeWorktreeDir } : {}),
+        ...(activeBranch ? { branch: activeBranch } : {}),
+      };
+    } finally {
+      if (usage.in + usage.out + usage.cached > 0) {
+        await apiRequest("/v1/usage", {
+          method: "POST",
+          signal: AbortSignal.timeout(5000),
+          body: { taskId, promptId: contract.promptId, model: contract.selectedModel, tokens: usage },
+        }).catch(() => {});
+      }
+    }
+  }
 
   if (workspacePruningSaved > 0) {
     params.onStep?.({
@@ -709,10 +833,14 @@ export async function runPromptTask(params: {
   }
   } finally {
     clearInterval(heartbeatTimer);
-    await unregisterDaemonLease(taskId).catch(() => {});
-    await apiRequest(`/v1/tasks/${taskId}/lease/release`, {
-      method: "POST",
-      body: { ...(leaseFence !== undefined ? { fence: leaseFence } : {}) },
-    }).catch(() => {});
+    if (agent) await heartbeat;
+    else await unregisterDaemonLease(taskId).catch(() => {});
+    if (leaseFence !== undefined || !agent) {
+      await apiRequest(`/v1/tasks/${taskId}/lease/release`, {
+        method: "POST",
+        body: { ...(leaseFence !== undefined ? { fence: leaseFence } : {}) },
+        ...(agent ? { signal: AbortSignal.timeout(5000) } : {}),
+      }).catch(() => {});
+    }
   }
 }
