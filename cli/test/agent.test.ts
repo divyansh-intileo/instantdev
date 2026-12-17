@@ -15,6 +15,7 @@ const tmpDirs: string[] = [];
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "instantdev-agent-"));
   tmpDirs.push(root);
+  vi.stubEnv("INSTANTDEV_HOME", path.join(root, ".instantdev"));
   execFileSync("git", ["init", "-q", root]);
   await fs.writeFile(path.join(root, "counter.ts"), "export const count = 1;\n");
   await fs.writeFile(path.join(root, ".gitignore"), "ignored.txt\n");
@@ -45,9 +46,15 @@ describe("coding agent", () => {
     const total = usage();
     const event = vi.fn(async () => {});
     const turn = vi.fn<ToolModel["turn"]>()
-      .mockResolvedValueOnce(result([{ id: "search", name: "search_code", input: { query: "const count" } }]))
+      .mockResolvedValueOnce(result([
+        { id: "search", name: "search_code", input: { query: "const count" } },
+        { id: "symbol", name: "find_symbols", input: { name: "count", kind: "variable" } },
+      ]))
       .mockImplementationOnce(async ({ messages, tools }) => {
-        expect(messages.at(-1)).toMatchObject({ role: "tool", results: [{ id: "search", content: expect.stringContaining("counter.ts") }] });
+        expect(messages.at(-1)).toMatchObject({ role: "tool", results: [
+          { id: "search", content: expect.stringContaining("counter.ts") },
+          { id: "symbol", content: expect.stringContaining('"name":"count"') },
+        ] });
         expect(tools.some((tool) => tool.name === "run_verification")).toBe(false);
         return result([{ id: "read", name: "read_file", input: { path: "counter.ts" } }]);
       })
@@ -76,7 +83,7 @@ describe("coding agent", () => {
     const turn = vi.fn<ToolModel["turn"]>()
       .mockResolvedValueOnce(result([{ id: "patch", name: "apply_patch", input: {} }]))
       .mockImplementationOnce(async ({ tools, messages }) => {
-        expect(tools.map((tool) => tool.name)).toEqual(["list_files", "read_file", "search_code"]);
+        expect(tools.map((tool) => tool.name)).toEqual(["list_files", "read_file", "search_code", "find_symbols"]);
         expect(messages.at(-1)).toMatchObject({ results: [{ failed: true, content: expect.stringContaining("execution policy") }] });
         return result([], "Read-only.");
       });

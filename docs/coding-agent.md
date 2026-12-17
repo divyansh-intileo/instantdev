@@ -21,6 +21,28 @@ snippet at a known file revision. The server controls available tools, write
 paths, approvals and the per-prompt token budget. Agent mode bypasses response
 caching. A run is capped at 20 model turns, 40 tool calls and 10 minutes.
 
+## Codebase search and symbols
+
+`search_code` uses Ripgrep on files in the task worktree's Git inventory.
+Install `rg` on your PATH to use it. The CLI falls back to its built-in
+literal search when Ripgrep is unavailable. Both paths redact matched source
+before it reaches the model and exclude ignored untracked files, symlinks,
+and known credential paths. Search is case-insensitive and returns up to
+20 line-numbered matches.
+
+`find_symbols` uses Tree-sitter to locate declarations in JavaScript,
+TypeScript, TSX, Python, Go, and Rust. You can ask for a name or kind within a
+file or directory and get back the matching declarations and their locations.
+The CLI ships the parsers as WebAssembly.
+
+The symbol index is built locally when the agent first asks for symbols.
+Subsequent lookups rescan the requested paths for changes, update added and
+modified files, and drop removed files. Unchanged files skip parsing and
+identical content can reuse symbols across task worktrees. The cache stores
+symbol metadata and file fingerprints in the InstantDev home directory.
+Large searches and indexing passes report when they reach a limit. Search a
+specific directory to narrow the scope.
+
 ## Verification image
 
 Supply a trusted, locally available Linux Docker image via
