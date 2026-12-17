@@ -80,10 +80,12 @@ export async function waitForApprovalDecision(params: {
   taskId: string;
   promptId: string;
   finding: RiskFinding;
+  signal?: AbortSignal;
   promptTerminal?: (question: string, signal: AbortSignal) => Promise<boolean>;
 }): Promise<{ approved: boolean; decidedVia: "cli" | "web" | "expired" }> {
   const created = await apiRequest<{ id: string; expiresAt: string }>("/v1/approvals", {
     method: "POST",
+    ...(params.signal ? { signal: params.signal } : {}),
     body: {
       taskId: params.taskId,
       promptId: params.promptId,
@@ -96,10 +98,25 @@ export async function waitForApprovalDecision(params: {
 
   const approvalId = created.id;
   const ac = new AbortController();
+  const signal = params.signal ? AbortSignal.any([params.signal, ac.signal]) : ac.signal;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
   let wsHandle: { close: () => void } | null = null;
 
   try {
     const racePromises: Array<Promise<{ approved: boolean; decidedVia: "cli" | "web" | "expired" }>> = [];
+
+    if (params.signal) {
+      signal.throwIfAborted();
+      racePromises.push(new Promise((resolve) => {
+        expiry = setTimeout(
+          () => resolve({ approved: false, decidedVia: "expired" }),
+          Math.max(0, Date.parse(created.expiresAt) - Date.now())
+        );
+      }));
+      racePromises.push(new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }));
+    }
 
     // 1. WebSocket listener for Web UI decisions
     racePromises.push(
@@ -117,7 +134,8 @@ export async function waitForApprovalDecision(params: {
           }
         })
           .then((h) => {
-            wsHandle = h;
+            if (signal.aborted) h.close();
+            else wsHandle = h;
           })
           .catch(() => {});
       })
@@ -127,14 +145,14 @@ export async function waitForApprovalDecision(params: {
     racePromises.push(
       new Promise((resolve) => {
         const timer = setInterval(async () => {
-          if (ac.signal.aborted) {
+          if (signal.aborted) {
             clearInterval(timer);
             return;
           }
           try {
             const res = await apiRequest<{
               approvals: Array<{ id: string; status: string; decidedVia?: "cli" | "web" }>;
-            }>("/v1/approvals");
+            }>("/v1/approvals", { signal });
             const found = res.approvals.find((a) => a.id === approvalId);
             if (found && found.status !== "pending") {
               clearInterval(timer);
@@ -147,7 +165,7 @@ export async function waitForApprovalDecision(params: {
             // ignore transient poll error
           }
         }, 1500);
-        ac.signal.addEventListener("abort", () => clearInterval(timer));
+        signal.addEventListener("abort", () => clearInterval(timer));
       })
     );
 
@@ -157,13 +175,17 @@ export async function waitForApprovalDecision(params: {
         params
           .promptTerminal(
             `Approve [${params.finding.risk}] "${params.finding.action}"? (y/N, or approve in Web UI): `,
-            ac.signal
+            signal
           )
           .then(async (yes) => {
-            await apiRequest(`/v1/approvals/${approvalId}/decide`, {
+            signal.throwIfAborted();
+            const request = apiRequest(`/v1/approvals/${approvalId}/decide`, {
               method: "POST",
+              signal,
               body: { decision: yes ? "approved" : "rejected", decidedVia: "cli" },
-            }).catch(() => {});
+            });
+            if (params.signal) await request;
+            else await request.catch(() => {});
             return { approved: yes, decidedVia: "cli" as const };
           })
       );
@@ -171,6 +193,7 @@ export async function waitForApprovalDecision(params: {
 
     return await Promise.race(racePromises);
   } finally {
+    clearTimeout(expiry);
     ac.abort();
     (wsHandle as { close: () => void } | null)?.close();
   }

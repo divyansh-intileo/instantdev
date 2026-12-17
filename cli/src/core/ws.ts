@@ -13,6 +13,10 @@ export async function subscribeChannel(
     `${wsBase}/ws${tokens ? `?token=${encodeURIComponent(tokens.accessToken)}` : ""}`
   );
 
+  ws.on("error", () => {
+    // Callers can continue via polling when the socket is unavailable.
+  });
+
   ws.on("open", () => {
     ws.send(JSON.stringify({ op: "sub", channel, lastSeq }));
   });

@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { anthropicToolTurn } from "./agent/anthropic.js";
+import type { ToolModel } from "./agent/loop.js";
 import { loadProviderSecrets } from "./auth.js";
 
 const execFileAsync = promisify(execFile);
@@ -29,12 +31,16 @@ export class ModelLimitError extends Error {
 export interface ProviderAdapter {
   name: string;
   invoke(input: ProviderInvokeInput): Promise<ProviderInvokeResult>;
+  turn?: ToolModel["turn"];
   estimateTokens(text: string): number;
   detectLimit(err: unknown): boolean;
 }
 
 export class ClaudeAdapter implements ProviderAdapter {
   name = "anthropic";
+  turn(input: Parameters<ToolModel["turn"]>[0]): ReturnType<ToolModel["turn"]> {
+    return anthropicToolTurn(input, () => { throw new ModelLimitError(input.model); });
+  }
   estimateTokens(text: string): number {
     return Math.ceil(text.length / 4);
   }

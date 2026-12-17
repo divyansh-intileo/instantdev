@@ -574,6 +574,11 @@ export function createTasksRouter(redis: RedisLike): Router {
               { _id: task._id, orgId: req.auth!.orgId },
               { $set: { status: "awaiting_approval" } }
             );
+          } else if (item.type === "task.cancelled") {
+            await TaskModel.updateOne(
+              { _id: task._id, orgId: req.auth!.orgId },
+              { $set: { status: "cancelled" } }
+            );
           } else if (item.type === "verify.result") {
             const st = String((item.payload as { status?: string })?.status ?? "verified");
             if (st === "verified" || st === "failed" || st === "blocked") {
