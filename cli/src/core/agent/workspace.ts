@@ -1,16 +1,20 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isPathAllowed } from "../guardrails.js";
 import { isExcludedSecretFile, maskSecrets } from "../masking.js";
+import { redactSource, searchWorkspace } from "./search.js";
 
 const exec = promisify(execFile);
 const fileLimit = 256 * 1024;
 const privatePaths = new Set([".git", ".instantdev", ".aigov", "node_modules", ".npmrc", ".netrc", ".ssh", ".aws", ".git-credentials"]);
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+function fingerprint(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
 
 function validPath(relative: string): boolean {
   return !/[\\:\x00-\x1f\x7f]/.test(relative) &&
@@ -52,13 +56,20 @@ export class AgentWorkspace {
     return current;
   }
 
-  private async readText(relative: string) {
+  async sourceMetadata(relative: string) {
+    const file = await this.target(relative, false);
+    const stat = await fs.lstat(file, { bigint: true });
+    if (!stat.isFile() || stat.size > fileLimit) throw new Error("File exceeds the regular text file limit.");
+    return { fingerprint: fingerprint(stat), size: Number(stat.size) };
+  }
+
+  async readText(relative: string) {
     const file = await this.target(relative, false);
     const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
     try {
-      const st = await handle.stat();
+      const st = await handle.stat({ bigint: true });
       if (!st.isFile() || st.size > fileLimit) throw new Error("File exceeds the regular text file limit.");
-      const bytes = Buffer.alloc(st.size + 1);
+      const bytes = Buffer.alloc(Number(st.size) + 1);
       let length = 0;
       while (length < bytes.length) {
         this.signal.throwIfAborted();
@@ -66,11 +77,13 @@ export class AgentWorkspace {
         if (bytesRead === 0) break;
         length += bytesRead;
       }
-      if (length !== st.size) throw new Error("File changed during the read.");
+      if (length !== Number(st.size) || fingerprint(await handle.stat({ bigint: true })) !== fingerprint(st)) {
+        throw new Error("File changed during the read.");
+      }
       const buffer = bytes.subarray(0, length);
       if (buffer.includes(0)) throw new Error("File is binary.");
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
-      return { text, sha256: digest(text), mode: st.mode & 0o777, size: st.size };
+      return { text, sha256: digest(text), mode: Number(st.mode) & 0o777, size: Number(st.size), fingerprint: fingerprint(st) };
     } finally {
       await handle.close();
     }
@@ -90,7 +103,7 @@ export class AgentWorkspace {
     if (!validPath(relative) || await this.isIgnored(relative)) throw new Error("Path is outside the readable workspace.");
 
     const file = await this.readText(relative);
-    const content = maskSecrets(file.text).masked.split("\n");
+    const content = redactSource(file.text).split("\n");
     const snippet = content.slice(start - 1, start - 1 + lines).join("\n");
     return {
       path: relative, sha256: file.sha256, start, totalLines: content.length,
@@ -98,26 +111,16 @@ export class AgentWorkspace {
     };
   }
 
-  async search(query: string, prefix: string) {
-    const files = await this.files(prefix);
-    const matches: Array<{ path: string; line: number; text: string }> = [];
-    let bytes = 0;
-    const queryLower = query.toLowerCase();
-    for (const relative of files.slice(0, 2000)) {
-      this.signal.throwIfAborted();
-      const file = await this.readText(relative).catch(() => null);
-      if (!file) continue;
-      bytes += file.size;
-      const lines = maskSecrets(file.text).masked.split("\n");
-      for (const [i, line] of lines.entries()) {
-        if (line.toLowerCase().includes(queryLower)) {
-          matches.push({ path: relative, line: i + 1, text: line.slice(0, 400) });
-          if (matches.length === 20) return { matches, limited: true };
-        }
-      }
-      if (bytes >= 8 * 1024 * 1024) return { matches, limited: true };
-    }
-    return { matches, limited: files.length > 2000 };
+  search(query: string, prefix: string) {
+    return searchWorkspace(this, query, prefix);
+  }
+
+  async repositoryIdentity(): Promise<string> {
+    const { stdout } = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd: this.root,
+      signal: this.signal,
+    });
+    return digest(await fs.realpath(stdout.replace(/\r?\n$/, "")));
   }
 
   async patch(

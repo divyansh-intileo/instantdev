@@ -13,12 +13,13 @@
   },
   "scripts": {
     "build": "tsc -b && pnpm bundle",
-    "bundle": "esbuild src/bin/instantdev.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/instantdev.mjs --banner:js='import { createRequire } from \"module\"; const require = createRequire(import.meta.url);'",
+    "bundle": "node scripts/bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
     "@instantdev/shared": "workspace:*",
+    "@vscode/tree-sitter-wasm": "0.3.1",
     "commander": "^12.1.0",
     "ws": "^8.18.0",
     "zod": "^3.24.1"
