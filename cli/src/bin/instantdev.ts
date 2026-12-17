@@ -13,7 +13,9 @@ import {
   saveConfig,
   saveTokens,
 } from "../core/auth.js";
-import { clearOutbox, readOutbox } from "../core/outbox.js";
+import { clearOutbox, replayOutbox } from "../core/outbox.js";
+import { getDaemonStatus, runDaemonLoop, startDaemon, stopDaemon } from "../core/daemon.js";
+import { pushBranch } from "../core/git.js";
 import { confirmSecretHandling, connectProviderInteractive, printProviderStatus } from "../core/connect.js";
 import { rollbackPromptCommit } from "../core/git.js";
 import { generateAndSaveTaskPlan } from "../core/planner.js";
@@ -342,15 +344,59 @@ program
   });
 
 const daemonCmd = program.command("daemon").description("Manage offline outbox & background sync");
+daemonCmd
+  .command("start")
+  .description("Start background sync daemon (15s lease heartbeat & outbox replay)")
+  .option("-f, --foreground", "Run daemon in the foreground")
+  .action(async (opts: { foreground?: boolean }) => {
+    const res = await startDaemon({ foreground: Boolean(opts.foreground) });
+    if (res.alreadyRunning) {
+      console.log(`InstantDev daemon already running (pid ${res.pid})`);
+    } else {
+      console.log(`InstantDev daemon started (pid ${res.pid}) — logs: ${res.logFile}`);
+    }
+  });
+
+daemonCmd
+  .command("stop")
+  .description("Stop background sync daemon")
+  .action(async () => {
+    const res = await stopDaemon();
+    if (res.stopped) {
+      console.log(`InstantDev daemon stopped (pid ${res.pid})`);
+    } else {
+      console.log("InstantDev daemon is not running");
+    }
+  });
+
+daemonCmd
+  .command("run", { hidden: true })
+  .action(async () => {
+    await runDaemonLoop();
+  });
+
 daemonCmd.command("status").action(async () => {
-  const items = await readOutbox();
-  console.log(`Queued outbox events: ${items.length}`);
+  const status = await getDaemonStatus();
+  console.log(`Daemon: ${status.running ? `running (pid ${status.pid})` : "stopped"}`);
+  console.log(`Queued outbox events: ${status.outboxCount}`);
+  console.log(`Log file: ${status.logFile}`);
 });
-daemonCmd.command("flush").action(async () => {
-  const items = await readOutbox();
-  console.log(`Flushed ${items.length} outbox items`);
-  await clearOutbox();
-});
+
+daemonCmd
+  .command("flush")
+  .description("Replay queued outbox events in FIFO order (or --discard to clear)")
+  .option("--discard", "Discard queued outbox events without replaying")
+  .action(async (opts: { discard?: boolean }) => {
+    if (opts.discard) {
+      await clearOutbox();
+      console.log("Discarded queued outbox events");
+      return;
+    }
+    const res = await replayOutbox();
+    console.log(
+      `Outbox replay: ${res.replayed} replayed, ${res.dropped} dropped, ${res.remaining} remaining${res.offline ? " (still offline)" : ""}`
+    );
+  });
 
 const cfgCmd = program.command("config").description("Get or set CLI config");
 cfgCmd.command("get <key>").action(async (key: string) => {
@@ -363,6 +409,72 @@ cfgCmd.command("set <key> <value>").action(async (key: string, value: string) =>
   await saveConfig(cfg);
   console.log(`Set ${key}=${value}`);
 });
+
+program
+  .command("pr <taskId>")
+  .description("Push task branch (approval-gated) and open a GitHub Pull Request with evidence")
+  .option("--base <branch>", "Target base branch", "main")
+  .option("--head <branch>", "Head branch (defaults to task branch)")
+  .option("--repo <owner/repo>", "GitHub repository slug (owner/repo)")
+  .option("--cwd <dir>", "Working directory", process.cwd())
+  .action(
+    async (
+      taskId: string,
+      opts: { base: string; head?: string; repo?: string; cwd: string }
+    ) => {
+      const taskInfo = await apiRequest<{ task: { branch?: string; title: string } }>(
+        `/v1/tasks/${taskId}`
+      );
+      const head = opts.head ?? taskInfo.task.branch;
+      if (!head) {
+        throw new Error("Task has no git branch; pass --head <branch>");
+      }
+
+      let res = await apiRequest<{
+        approvalRequired?: boolean;
+        approvalId?: string;
+        pullRequest?: { url: string; number?: number };
+        preview?: { title: string; body: string; evidenceUrl: string };
+      }>(`/v1/tasks/${taskId}/pr`, {
+        method: "POST",
+        body: { base: opts.base, head, ...(opts.repo ? { repo: opts.repo } : {}) },
+      });
+
+      if (res.approvalRequired && res.approvalId) {
+        console.log(
+          `Approval required for git_push (${res.approvalId}). Approve in the Web UI (Approvals queue) to continue…`
+        );
+        let status = "pending";
+        const deadline = Date.now() + 10 * 60 * 1000;
+        while (status === "pending" && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const list = await apiRequest<{ approvals: Array<{ id: string; status: string }> }>(
+            "/v1/approvals"
+          );
+          const found = list.approvals.find((a) => a.id === res.approvalId);
+          if (found) status = found.status;
+        }
+        if (status !== "approved") {
+          console.error(`PR creation not approved (status: ${status}).`);
+          process.exit(EXIT_GENERIC);
+        }
+        const pushed = await pushBranch(opts.cwd, head);
+        if (!pushed.ok) {
+          console.warn(`Warning: git push failed (${pushed.error}); attempting PR creation anyway…`);
+        }
+        res = await apiRequest(`/v1/tasks/${taskId}/pr`, {
+          method: "POST",
+          body: { base: opts.base, head, ...(opts.repo ? { repo: opts.repo } : {}) },
+        });
+      }
+
+      if (res.pullRequest?.url) {
+        console.log(`Opened Pull Request #${res.pullRequest.number ?? ""}: ${res.pullRequest.url}`);
+      } else if (res.preview) {
+        console.log(`PR Preview (${res.preview.title}):\n${res.preview.body}`);
+      }
+    }
+  );
 
 program.parseAsync(process.argv).catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));

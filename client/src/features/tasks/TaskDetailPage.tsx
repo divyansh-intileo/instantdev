@@ -61,10 +61,79 @@ type TaskDetailResponse = {
     spec?: string
     plan?: TaskPlan | null
     branch?: string
+    pullRequest?: { url?: string; number?: number; branch?: string; baseBranch?: string } | null
     lastSeq: number
   }
   events: TaskEvent[]
   prompts: Array<{ id: string; seq: number; textMasked: string; modelRef: string; status: string }>
+}
+
+type TaskEvidenceResponse = {
+  intent: {
+    title: string
+    spec: string | null
+    plan: TaskPlan | null
+    plannedWriteScope: string[]
+    prompts: Array<{
+      id: string
+      seq: number
+      textMasked: string
+      modelRef: string
+      status: string
+      rolledBackAt: string | null
+    }>
+  }
+  actual: {
+    branch: string | null
+    baseCommit: string | null
+    filesRead: Array<{ seq: number; path: string; at: string }>
+    changes: Array<{
+      promptId: string
+      path: string
+      status: string
+      add: number
+      del: number
+      rolledBack: boolean
+    }>
+    totalAdd: number
+    totalDel: number
+    commands: Array<{ seq: number; command: string; exitCode?: number; at: string }>
+  }
+  policy: {
+    version: number
+    allowedModels: string[]
+    allowedTools: string[]
+    writePathAllowlist: string[]
+    writePathDenylist: string[]
+    requireApprovalFor: string[]
+    maxTokensPerPrompt: number
+    maxCostUsdPerTask: number
+    taskRoutingRules: Array<{ taskType: string; model: string; allowLimitFallback?: boolean }>
+  }
+  verifications: Array<{
+    seq: number
+    passed: boolean
+    attempt?: number
+    maxAttempts?: number
+    command?: string
+    exitCode?: number
+    summary: string
+    output?: string
+    at: string
+  }>
+  approvals: Array<{
+    id: string
+    action: string
+    risk: string
+    scope: string
+    status: string
+    decidedBy: string | null
+    decidedVia: string | null
+    reason: string | null
+    createdAt: string
+    updatedAt: string
+  }>
+  routingDecisions: TaskEvent[]
 }
 
 const tabs = ['Live timeline', 'Changes by prompt', 'Plan & work packages', 'Trust & evidence']
@@ -80,6 +149,7 @@ export function TaskDetailPage() {
   const [rollbackError, setRollbackError] = useState('')
   const [rollbackConflict, setRollbackConflict] = useState(false)
   const [fallbackModel, setFallbackModel] = useState('')
+  const [prMessage, setPrMessage] = useState('')
 
   const modelsQ = useQuery({
     queryKey: ['models'],
@@ -120,6 +190,12 @@ export function TaskDetailPage() {
       apiFetch<{ costUsd: number; tokensIn: number; tokensOut: number; savedTokens: number }>(
         `/v1/usage/tasks/${id}`,
       ),
+    enabled: Boolean(id),
+  })
+
+  const evidenceQ = useQuery({
+    queryKey: ['task-evidence', id],
+    queryFn: () => apiFetch<TaskEvidenceResponse>(`/v1/tasks/${id}/evidence`),
     enabled: Boolean(id),
   })
 
@@ -198,6 +274,31 @@ export function TaskDetailPage() {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['task', id] }),
   })
 
+  const prMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{
+        approvalRequired?: boolean
+        message?: string
+        pullRequest?: { url?: string; number?: number }
+        preview?: { title: string; evidenceUrl: string }
+      }>(`/v1/tasks/${id}/pr`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    onSuccess: (res) => {
+      if (res.approvalRequired) {
+        setPrMessage(res.message ?? 'git_push approval queued in Approvals.')
+        void qc.invalidateQueries({ queryKey: ['approvals'] })
+      } else if (res.pullRequest?.url) {
+        setPrMessage(`Pull Request #${res.pullRequest.number ?? ''} opened.`)
+        void qc.invalidateQueries({ queryKey: ['task', id] })
+      }
+    },
+    onError: (err) => {
+      setPrMessage(err instanceof Error ? err.message : 'Unable to create PR')
+    },
+  })
+
   const task = taskQ.data?.task
   const tokensUsed = (usageQ.data?.tokensIn ?? 0) + (usageQ.data?.tokensOut ?? 0)
 
@@ -220,9 +321,30 @@ export function TaskDetailPage() {
             <button className="danger" onClick={() => cmdMutation.mutate('cancel')}>
               <Square size={13} /> Cancel
             </button>
+            {task?.pullRequest?.url ? (
+              <a
+                className="primary"
+                href={task.pullRequest.url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <GitBranch size={14} /> PR #{task.pullRequest.number ?? 'open'}
+              </a>
+            ) : (
+              task?.branch && (
+                <button
+                  className="primary"
+                  disabled={prMutation.isPending}
+                  onClick={() => prMutation.mutate()}
+                >
+                  <GitBranch size={14} /> {prMutation.isPending ? 'Creating PR…' : 'Create PR'}
+                </button>
+              )
+            )}
           </div>
         }
       />
+      {prMessage && <p className="muted-copy" style={{ marginBottom: 12 }}>{prMessage}</p>}
       <div className="task-meta">
         <StatusPill status={task?.status ?? 'paused_offline'} />
         <span>
@@ -330,7 +452,14 @@ export function TaskDetailPage() {
               deciding={planMutation.isPending}
             />
           )}
-          {tab === 3 && <Trust events={liveEvents} />}
+          {tab === 3 && (
+            <Trust
+              evidence={evidenceQ.data}
+              loading={evidenceQ.isPending}
+              events={liveEvents}
+              onInspectRouting={(ev) => setSelectedEvent(ev)}
+            />
+          )}
         </div>
       )}
 
@@ -746,52 +875,268 @@ function Plan({
   )
 }
 
-function Trust({ events }: { events: TaskEvent[] }) {
-  const filesRead = events.filter((e) => e.type === 'file.read')
-  const filesEdited = events.filter((e) => e.type === 'file.edited')
-  const verifyEvents = events.filter((e) => e.type === 'verify.result')
+function Trust({
+  evidence,
+  loading,
+  events,
+  onInspectRouting,
+}: {
+  evidence?: TaskEvidenceResponse
+  loading: boolean
+  events: TaskEvent[]
+  onInspectRouting: (event: TaskEvent) => void
+}) {
+  if (loading && !evidence) {
+    return (
+      <Card>
+        <SkeletonRows count={5} />
+      </Card>
+    )
+  }
+
+  const filesRead = evidence?.actual.filesRead ?? events.filter((e) => e.type === 'file.read').map((e) => ({
+    seq: e.seq,
+    path: String(e.payload.path ?? ''),
+    at: e.at,
+  }))
+  const changes = evidence?.actual.changes ?? []
+  const verifications = evidence?.verifications ?? []
+  const approvals = evidence?.approvals ?? []
+  const routingDecisions =
+    evidence?.routingDecisions ??
+    events.filter((e) => ['model.selected', 'model.switched', 'model.fallback'].includes(e.type))
+  const policy = evidence?.policy
+  const plannedScope = evidence?.intent.plannedWriteScope ?? []
 
   return (
-    <div className="trust-grid">
+    <div className="trust-stack">
+      <div className="trust-grid">
+        <Card>
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Intent vs. actual</p>
+              <h2>Scope & file evidence</h2>
+            </div>
+            <FileCode2 size={18} />
+          </div>
+          <div className="evidence-body">
+            <div className="evidence-block">
+              <span className="evidence-label">Intended goal</span>
+              <p>{evidence?.intent.plan?.summary ?? evidence?.intent.spec ?? evidence?.intent.title ?? 'Direct prompt execution'}</p>
+              {plannedScope.length > 0 && (
+                <div className="evidence-tags">
+                  {plannedScope.map((scope) => (
+                    <code key={scope} className="evidence-pill">{scope}</code>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="evidence-block">
+              <span className="evidence-label">
+                Actual changes ({changes.length} files · +{evidence?.actual.totalAdd ?? 0} / -{evidence?.actual.totalDel ?? 0})
+              </span>
+              {changes.length === 0 ? (
+                <p className="muted-copy">No file modifications recorded yet.</p>
+              ) : (
+                <ul className="evidence-list">
+                  {changes.map((c, idx) => (
+                    <li key={`${c.promptId}-${c.path}-${idx}`}>
+                      <code>{c.path}</code>
+                      <span>
+                        +{c.add} / -{c.del}
+                        {c.rolledBack && <em className="evidence-tag-warn">rolled back</em>}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="evidence-block">
+              <span className="evidence-label">Files read ({filesRead.length})</span>
+              {filesRead.length === 0 ? (
+                <p className="muted-copy">No file reads recorded.</p>
+              ) : (
+                <div className="evidence-tags">
+                  {filesRead.slice(0, 12).map((f) => (
+                    <code key={`${f.seq}-${f.path}`} className="evidence-pill">{f.path}</code>
+                  ))}
+                  {filesRead.length > 12 && (
+                    <span className="muted-copy">+{filesRead.length - 12} more</span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </Card>
+
+        <Card>
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Active permissions</p>
+              <h2>Policy v{policy?.version ?? 1} guardrails</h2>
+            </div>
+            <ShieldCheck size={18} />
+          </div>
+          {!policy ? (
+            <EmptyState title="Policy details unavailable" />
+          ) : (
+            <div className="evidence-body">
+              <div className="evidence-block">
+                <span className="evidence-label">Write allowlist</span>
+                <div className="evidence-tags">
+                  {policy.writePathAllowlist.map((p) => (
+                    <code key={p} className="evidence-pill">{p}</code>
+                  ))}
+                </div>
+              </div>
+              <div className="evidence-block">
+                <span className="evidence-label">Write denylist</span>
+                <div className="evidence-tags">
+                  {policy.writePathDenylist.map((p) => (
+                    <code key={p} className="evidence-pill evidence-pill--warn">{p}</code>
+                  ))}
+                </div>
+              </div>
+              <div className="evidence-block">
+                <span className="evidence-label">Human approval gates</span>
+                <div className="evidence-tags">
+                  {policy.requireApprovalFor.map((a) => (
+                    <span key={a} className="evidence-pill">{a}</span>
+                  ))}
+                </div>
+              </div>
+              <div className="evidence-block">
+                <span className="evidence-label">Allowed models & limits</span>
+                <p className="muted-copy">
+                  Max {policy.maxTokensPerPrompt.toLocaleString()} tokens/prompt · ${policy.maxCostUsdPerTask} cap/task ·{' '}
+                  {policy.allowedModels.length} allowed model patterns
+                </p>
+              </div>
+            </div>
+          )}
+        </Card>
+
+        <Card>
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Verification</p>
+              <h2>Verification logs</h2>
+            </div>
+            <CheckCircle2 size={18} />
+          </div>
+          {verifications.length === 0 ? (
+            <EmptyState title="No verification events yet" />
+          ) : (
+            <div className="evidence-body">
+              {verifications.map((v) => (
+                <div key={v.seq} className="evidence-item">
+                  <div className="evidence-item-head">
+                    <span className={v.passed ? 'evidence-badge evidence-badge--ok' : 'evidence-badge evidence-badge--fail'}>
+                      {v.passed ? 'Passed' : 'Failed'}
+                    </span>
+                    <strong>{v.summary}</strong>
+                    {typeof v.attempt === 'number' && (
+                      <small>Attempt {v.attempt}{v.maxAttempts ? `/${v.maxAttempts}` : ''}</small>
+                    )}
+                  </div>
+                  {v.command && (
+                    <p className="muted-copy">
+                      <code>{v.command}</code>
+                      {typeof v.exitCode === 'number' ? ` (exit ${v.exitCode})` : ''}
+                    </p>
+                  )}
+                  {v.output && (
+                    <details className="evidence-details">
+                      <summary>View output</summary>
+                      <pre className="evidence-log">{v.output}</pre>
+                    </details>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        <Card>
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Human oversight</p>
+              <h2>Approvals & plan sign-off</h2>
+            </div>
+            <AlertTriangle size={18} />
+          </div>
+          <div className="evidence-body">
+            {evidence?.intent.plan && (
+              <div className="evidence-item">
+                <div className="evidence-item-head">
+                  <span className={`evidence-badge ${evidence.intent.plan.status === 'approved' ? 'evidence-badge--ok' : ''}`}>
+                    Plan {evidence.intent.plan.status}
+                  </span>
+                  <strong>Execution plan</strong>
+                </div>
+                {evidence.intent.plan.approvedAt && (
+                  <p className="muted-copy">
+                    Approved at {new Date(evidence.intent.plan.approvedAt).toLocaleString()}
+                  </p>
+                )}
+              </div>
+            )}
+            {approvals.length === 0 && !evidence?.intent.plan ? (
+              <EmptyState title="No approvals requested" detail="Sensitive actions and plans will appear here." />
+            ) : approvals.length === 0 ? (
+              <p className="muted-copy">No risky action approvals triggered for this task.</p>
+            ) : (
+              approvals.map((a) => (
+                <div key={a.id} className="evidence-item">
+                  <div className="evidence-item-head">
+                    <span className={`evidence-badge ${a.status === 'approved' ? 'evidence-badge--ok' : a.status === 'rejected' ? 'evidence-badge--fail' : ''}`}>
+                      {a.status}
+                    </span>
+                    <strong>{a.action}</strong>
+                    <small>{a.risk} risk</small>
+                  </div>
+                  {a.scope && <p className="muted-copy">Scope: <code>{a.scope}</code></p>}
+                  {a.reason && <p className="muted-copy">Note: {a.reason}</p>}
+                  <small className="muted-copy">
+                    {a.decidedVia ? `via ${a.decidedVia} · ` : ''}
+                    {new Date(a.createdAt).toLocaleString()}
+                  </small>
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+      </div>
+
       <Card>
         <div className="section-heading">
           <div>
-            <p className="eyebrow">Scope</p>
-            <h2>Files read & edited</h2>
+            <p className="eyebrow">Model routing</p>
+            <h2>Routing &quot;Why&quot; decisions</h2>
           </div>
-          <FileCode2 size={18} />
+          <GitBranch size={18} />
         </div>
-        {filesRead.length === 0 && filesEdited.length === 0 ? (
-          <EmptyState title="File evidence unavailable" />
+        {routingDecisions.length === 0 ? (
+          <EmptyState
+            title="No routing switches recorded"
+            detail="Model selections, policy task-type routing, and fallback decisions appear here."
+          />
         ) : (
-          <ul>
-            {filesRead.map((e) => (
-              <li key={e.seq}>Read: <code>{String(e.payload.path ?? '')}</code></li>
+          <div className="evidence-body">
+            {routingDecisions.map((ev) => (
+              <div key={ev.seq} className="evidence-routing-row">
+                <div>
+                  <strong>{ev.summary?.text ?? ev.type}</strong>
+                  <p className="muted-copy">{ev.summary?.why ?? 'Click Why? to inspect full routing payload.'}</p>
+                </div>
+                <button className="secondary" type="button" onClick={() => onInspectRouting(ev)}>
+                  Why? <ChevronRight size={13} />
+                </button>
+              </div>
             ))}
-            {filesEdited.map((e) => (
-              <li key={e.seq}>Edited: <code>{String(e.payload.path ?? '')}</code></li>
-            ))}
-          </ul>
-        )}
-      </Card>
-      <Card>
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Verification</p>
-            <h2>Verification events</h2>
           </div>
-          <ShieldCheck size={18} />
-        </div>
-        {verifyEvents.length === 0 ? (
-          <EmptyState title="No verification events yet" />
-        ) : (
-          <ul>
-            {verifyEvents.map((e) => (
-              <li key={e.seq}>
-                {e.summary?.text ?? 'Verified'} — {String(e.payload.summary ?? '')}
-              </li>
-            ))}
-          </ul>
         )}
       </Card>
     </div>

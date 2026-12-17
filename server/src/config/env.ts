@@ -13,6 +13,14 @@ const EnvSchema = z.object({
   API_URL: z.string().default("http://localhost:4000"),
   CACHE_TTL_HOURS: z.coerce.number().positive().default(24),
   POLICY_CACHE_HOURS: z.coerce.number().positive().default(24),
+  OIDC_GOOGLE_CLIENT_ID: z.string().optional(),
+  OIDC_GOOGLE_CLIENT_SECRET: z.string().optional(),
+  OIDC_MICROSOFT_CLIENT_ID: z.string().optional(),
+  OIDC_MICROSOFT_CLIENT_SECRET: z.string().optional(),
+  OIDC_MICROSOFT_TENANT: z.string().default("common"),
+  GITHUB_TOKEN: z.string().optional(),
+  GITHUB_APP_ID: z.string().optional(),
+  GITHUB_APP_PRIVATE_KEY: z.string().optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

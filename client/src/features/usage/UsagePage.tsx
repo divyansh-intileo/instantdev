@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Banknote, Coins, Database, Gauge, Sparkles, Zap } from 'lucide-react'
+import { Banknote, CheckCircle2, Coins, Database, Gauge, Sparkles, Zap } from 'lucide-react'
 import { apiFetch } from '../../lib/api'
 import { Card, EmptyState, PageHeader, Progress, SkeletonRows } from '../../components/ui'
 
@@ -12,6 +12,12 @@ type UsageResponse = {
     savedCacheHits: number
     savedContextPruning: number
     savedRollover: number
+  }
+  kpis?: {
+    verifiedTasksCount: number
+    tasksWithVerifyCount: number
+    firstPassVerificationPct: number | null
+    costPerVerifiedTaskUsd: number | null
   }
   records: Array<{
     _id: string
@@ -29,6 +35,8 @@ type BudgetsResponse = {
     teamId: string
     teamName: string
     budget: { tokens: number; usd: number; period: string }
+    spentUsd?: number
+    spentTokens?: number
   }>
 }
 
@@ -76,6 +84,25 @@ export function UsagePage() {
               value={t ? totalSaved.toLocaleString() : 'Unavailable'}
               tone="green"
             />
+            <Metric
+              icon={<Banknote />}
+              label="Cost / verified task"
+              value={
+                usage.data?.kpis?.costPerVerifiedTaskUsd != null
+                  ? `$${usage.data.kpis.costPerVerifiedTaskUsd.toFixed(4)}`
+                  : 'Unavailable'
+              }
+            />
+            <Metric
+              icon={<CheckCircle2 />}
+              label="First-pass verify %"
+              value={
+                usage.data?.kpis?.firstPassVerificationPct != null
+                  ? `${usage.data.kpis.firstPassVerificationPct}%`
+                  : 'Unavailable'
+              }
+              tone="green"
+            />
           </div>
 
           <div className="usage-layout">
@@ -121,17 +148,19 @@ export function UsagePage() {
               {budgetsQ.data?.budgets.length ? (
                 <div className="budget-list">
                   {budgetsQ.data.budgets.map((b) => {
-                    const spent = t?.costUsd ?? 0
+                    const spent = b.spentUsd ?? t?.costUsd ?? 0
                     const limit = b.budget?.usd || 100
+                    const spentTok = b.spentTokens ?? 0
+                    const tokLimit = b.budget?.tokens || 1_000_000
                     return (
                       <div key={b.teamId}>
                         <span>
                           <strong>{b.teamName}</strong>
                           <small>
-                            ${spent.toFixed(2)} of ${limit} ({b.budget?.period ?? 'monthly'})
+                            ${spent.toFixed(2)} of ${limit} · {spentTok.toLocaleString()} / {tokLimit.toLocaleString()} tok ({b.budget?.period ?? 'monthly'})
                           </small>
                         </span>
-                        <Progress value={Math.min(100, (spent / limit) * 100)} />
+                        <Progress value={Math.min(100, Math.max((spent / limit) * 100, (spentTok / tokLimit) * 100))} />
                       </div>
                     )
                   })}

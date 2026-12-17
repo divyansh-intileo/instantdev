@@ -27,6 +27,7 @@ const UserSchema = new Schema(
     mfa: {
       enabled: { type: Boolean, default: false },
       secret: { type: String },
+      recoveryCodeHashes: [{ type: String }],
     },
     oidcSubjects: [{ provider: String, sub: String }],
     status: { type: String, enum: ["active", "locked", "disabled"], default: "active" },
@@ -174,6 +175,13 @@ const TaskSchema = new Schema(
     plan: { type: Schema.Types.Mixed },
     branch: { type: String },
     baseCommit: { type: String },
+    pullRequest: {
+      url: { type: String },
+      number: { type: Number },
+      branch: { type: String },
+      baseBranch: { type: String },
+      createdAt: { type: Date },
+    },
     runner: {
       deviceId: { type: Schema.Types.ObjectId, ref: "Device" },
       leaseExpiresAt: { type: Date },
@@ -377,6 +385,46 @@ const NotificationSchema = new Schema(
 );
 NotificationSchema.index({ userId: 1, readAt: 1, createdAt: -1 });
 
+const MemoryItemSchema = new Schema(
+  {
+    orgId: { type: Schema.Types.ObjectId, ref: "Org", required: true },
+    scope: { type: String, enum: ["org", "project"], default: "project" },
+    projectId: { type: Schema.Types.ObjectId, ref: "Project" },
+    kind: {
+      type: String,
+      enum: ["convention", "architecture", "gotcha", "runbook"],
+      default: "convention",
+    },
+    title: { type: String, required: true },
+    content: { type: String, required: true },
+    tags: [{ type: String }],
+    status: {
+      type: String,
+      enum: ["pending", "approved", "rejected", "stale"],
+      default: "pending",
+    },
+    retrievalMode: { type: String, enum: ["lexical"], default: "lexical" },
+    provenance: {
+      taskId: { type: Schema.Types.ObjectId, ref: "Task" },
+      promptId: { type: Schema.Types.ObjectId, ref: "Prompt" },
+      sourcePath: { type: String },
+      proposedBy: { type: Schema.Types.ObjectId, ref: "User" },
+      note: { type: String },
+    },
+    approvedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    approvedAt: { type: Date },
+    rejectedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    rejectedAt: { type: Date },
+    decisionReason: { type: String },
+    expiresAt: { type: Date, required: true },
+    lastUsedAt: { type: Date },
+  },
+  { timestamps: true }
+);
+MemoryItemSchema.index({ orgId: 1, scope: 1, projectId: 1, status: 1, updatedAt: -1 });
+MemoryItemSchema.index({ title: "text", content: "text", tags: "text" });
+MemoryItemSchema.plugin(tenantIsolationPlugin);
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyDoc = Record<string, any>;
 
@@ -405,6 +453,7 @@ export const ResponseCacheModel = model("ResponseCache", ResponseCacheSchema);
 export const CommandModel = model("Command", CommandSchema);
 export const AuditLogModel = model("AuditLog", AuditLogSchema);
 export const NotificationModel = model("Notification", NotificationSchema);
+export const MemoryItemModel = model("MemoryItem", MemoryItemSchema);
 
 export async function seedDefaultModels(): Promise<void> {
   const defaults = [

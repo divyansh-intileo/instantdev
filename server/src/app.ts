@@ -15,6 +15,7 @@ import { createAdminRouter } from "./modules/admin.js";
 import { createApprovalsRouter } from "./modules/approvals.js";
 import { createAuthRouter } from "./modules/auth.js";
 import { createDevicesRouter } from "./modules/devices.js";
+import { createMemoryRouter } from "./modules/memory.js";
 import { createModelsRouter } from "./modules/models.js";
 import { createOrgsRouter } from "./modules/orgs.js";
 import { createProjectsRouter } from "./modules/projects.js";
@@ -115,6 +116,7 @@ echo "Next step: run 'instantdev login'"
   v1.use("/", createModelsRouter());
   v1.use("/", createUsageRouter());
   v1.use("/", createDevicesRouter());
+  v1.use("/", createMemoryRouter());
   v1.use("/", createAdminRouter());
 
   app.use("/v1", v1);

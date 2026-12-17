@@ -20,6 +20,7 @@ import {
 } from "./git.js";
 import { applyStructuredEdits } from "./guardrails.js";
 import { maskSecrets, removeSecrets, unmaskSecrets } from "./masking.js";
+import { registerDaemonLease, unregisterDaemonLease } from "./daemon.js";
 import { enqueueOutbox } from "./outbox.js";
 import { ModelLimitError, selectProviderAdapter, type ProviderAdapter } from "./providers.js";
 import { detectVerificationCommand, runVerification } from "./verifier.js";
@@ -243,7 +244,11 @@ export async function runPromptTask(params: {
         taskId: "offline",
         type: "task.created",
         actor: { kind: "user", id: "local" },
-        payload: { title: masked.slice(0, 120) },
+        payload: {
+          projectId: params.projectId,
+          title: masked.slice(0, 120),
+          spec: masked,
+        },
         idempotencyKey: crypto.randomUUID(),
         at: new Date().toISOString(),
       });
@@ -254,6 +259,37 @@ export async function runPromptTask(params: {
     }
   }
 
+  let leaseFence: number | undefined;
+  const sendHeartbeat = async () => {
+    try {
+      const hb = await apiRequest<{ fence: number }>(`/v1/tasks/${taskId}/lease/heartbeat`, {
+        method: "POST",
+        body: { ...(leaseFence !== undefined ? { fence: leaseFence } : {}), ttlSeconds: 45 },
+      });
+      leaseFence = hb.fence;
+      await registerDaemonLease(taskId!, hb.fence).catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("409") || msg.includes("fenced")) {
+        params.onStep?.({
+          kind: "warn",
+          message: "Runner lease fenced out by another session",
+        });
+      } else if (msg.includes("fetch failed") || msg.includes("ECONNREFUSED")) {
+        params.onStep?.({
+          kind: "warn",
+          message: "Offline: lease heartbeat missed (events queued in outbox)",
+        });
+      }
+    }
+  };
+  await sendHeartbeat();
+  const heartbeatTimer = setInterval(() => {
+    void sendHeartbeat();
+  }, 15_000);
+  heartbeatTimer.unref();
+
+  try {
   const workDir = activeWorktreeDir ?? params.cwd;
 
   const contract = await apiRequest<ExecutionContract>(`/v1/tasks/${taskId}/prompts`, {
@@ -670,5 +706,13 @@ export async function runPromptTask(params: {
       promptId: contract.promptId,
       errorMessage,
     };
+  }
+  } finally {
+    clearInterval(heartbeatTimer);
+    await unregisterDaemonLease(taskId).catch(() => {});
+    await apiRequest(`/v1/tasks/${taskId}/lease/release`, {
+      method: "POST",
+      body: { ...(leaseFence !== undefined ? { fence: leaseFence } : {}) },
+    }).catch(() => {});
   }
 }

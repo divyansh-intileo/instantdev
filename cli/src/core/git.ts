@@ -164,3 +164,19 @@ export async function rollbackPromptCommit(
     };
   }
 }
+
+export async function pushBranch(
+  cwd: string,
+  branch: string,
+  remote = "origin"
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await git(cwd, ["push", "-u", remote, branch]);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

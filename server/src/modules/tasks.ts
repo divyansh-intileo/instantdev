@@ -16,6 +16,7 @@ import {
 } from "@instantdev/shared";
 import { getEnv } from "../config/env.js";
 import {
+  ApprovalModel,
   CommandModel,
   EventModel,
   FileChangeModel,
@@ -24,7 +25,10 @@ import {
   PromptModel,
   ResponseCacheModel,
   TaskModel,
+  TeamModel,
+  UsageRecordModel,
 } from "../db/models.js";
+import { recordAudit } from "../lib/audit.js";
 import { computeEventHash } from "../lib/crypto.js";
 import type { RedisLike } from "../lib/redis.js";
 import { requireAuth } from "../middleware/auth.js";
@@ -193,6 +197,7 @@ export function createTasksRouter(redis: RedisLike): Router {
           plan: task.plan ?? null,
           branch: task.branch,
           baseCommit: task.baseCommit,
+          pullRequest: task.pullRequest ?? null,
           lastSeq: task.lastSeq,
           createdAt: task.createdAt,
           updatedAt: task.updatedAt,
@@ -313,16 +318,98 @@ export function createTasksRouter(redis: RedisLike): Router {
     validateBody(SubmitPromptSchema),
     async (req, res, next) => {
       try {
-        const task = await TaskModel.findOneAndUpdate(
-          { _id: req.params.id, orgId: req.auth!.orgId },
-          { $inc: { lastPromptSeq: 1 } },
-          { new: true }
-        );
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId });
         if (!task) {
           throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
         }
 
         const { rules, version } = await resolvePolicy(req.auth!.orgId, String(task.projectId));
+
+        // Hard budget & token cap enforcement before executing prompt
+        if (
+          rules.maxTokensPerPrompt > 0 &&
+          typeof req.body.sentContextTokens === "number" &&
+          req.body.sentContextTokens > rules.maxTokensPerPrompt
+        ) {
+          throw new AppError(
+            403,
+            ErrorCode.POLICY_DENIED,
+            `Prompt context (${req.body.sentContextTokens.toLocaleString()} tokens) exceeds policy cap (${rules.maxTokensPerPrompt.toLocaleString()})`
+          );
+        }
+
+        if (rules.maxCostUsdPerTask > 0) {
+          const taskUsage = await UsageRecordModel.aggregate<{ totalUsd: number }>([
+            { $match: { orgId: task.orgId, taskId: task._id } },
+            { $group: { _id: null, totalUsd: { $sum: "$costUsd" } } },
+          ]);
+          const taskSpentUsd = taskUsage[0]?.totalUsd ?? 0;
+          if (taskSpentUsd >= rules.maxCostUsdPerTask) {
+            throw new AppError(
+              403,
+              ErrorCode.POLICY_DENIED,
+              `Task USD budget cap ($${rules.maxCostUsdPerTask.toFixed(2)}) reached ($${taskSpentUsd.toFixed(4)} spent)`
+            );
+          }
+        }
+
+        const project = await ProjectModel.findOne({ _id: task.projectId, orgId: req.auth!.orgId }).lean();
+        if (project?.teamId) {
+          const team = await TeamModel.findOne({ _id: project.teamId, orgId: req.auth!.orgId }).lean();
+          if (team?.budget) {
+            const now = new Date();
+            const periodStart =
+              team.budget.period === "daily"
+                ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+                : team.budget.period === "weekly"
+                  ? new Date(now.getTime() - 7 * 86_400_000)
+                  : new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+
+            const teamUsage = await UsageRecordModel.aggregate<{
+              totalUsd: number;
+              totalTokens: number;
+            }>([
+              {
+                $match: {
+                  orgId: task.orgId,
+                  teamId: team._id,
+                  at: { $gte: periodStart },
+                },
+              },
+              {
+                $group: {
+                  _id: null,
+                  totalUsd: { $sum: "$costUsd" },
+                  totalTokens: { $sum: { $add: ["$tokens.in", "$tokens.out"] } },
+                },
+              },
+            ]);
+            const teamSpentUsd = teamUsage[0]?.totalUsd ?? 0;
+            const teamSpentTokens = teamUsage[0]?.totalTokens ?? 0;
+
+            if (team.budget.usd > 0 && teamSpentUsd >= team.budget.usd) {
+              throw new AppError(
+                403,
+                ErrorCode.POLICY_DENIED,
+                `Team '${team.name}' ${team.budget.period} USD budget ($${team.budget.usd.toFixed(2)}) exceeded`
+              );
+            }
+            if (team.budget.tokens > 0 && teamSpentTokens >= team.budget.tokens) {
+              throw new AppError(
+                403,
+                ErrorCode.POLICY_DENIED,
+                `Team '${team.name}' ${team.budget.period} token budget (${team.budget.tokens.toLocaleString()}) exceeded`
+              );
+            }
+          }
+        }
+
+        const updatedTask = await TaskModel.findOneAndUpdate(
+          { _id: req.params.id, orgId: req.auth!.orgId },
+          { $inc: { lastPromptSeq: 1 } },
+          { new: true }
+        );
+        const promptSeq = updatedTask?.lastPromptSeq ?? task.lastPromptSeq + 1;
         const isModelAllowed = (m: string) =>
           rules.allowedModels.includes(m) ||
           rules.allowedModels.includes("*") ||
@@ -371,7 +458,7 @@ export function createTasksRouter(redis: RedisLike): Router {
           orgId: req.auth!.orgId,
           taskId: task._id,
           userId: req.auth!.userId,
-          seq: task.lastPromptSeq,
+          seq: promptSeq,
           textMasked: req.body.textMasked,
           secretsMaskedCount: req.body.secretsMaskedCount,
           promptHash: req.body.promptHash,
@@ -421,6 +508,13 @@ export function createTasksRouter(redis: RedisLike): Router {
           throw new AppError(409, ErrorCode.SEQ_GAP, "Sequence gap detected; replay required", {
             serverLastSeq: task.lastSeq,
           });
+        }
+
+        if (task.status === "paused_offline") {
+          await TaskModel.updateOne(
+            { _id: task._id, orgId: req.auth!.orgId, status: "paused_offline" },
+            { $set: { status: "running" } }
+          );
         }
 
         const inserted: unknown[] = [];
@@ -641,6 +735,158 @@ export function createTasksRouter(redis: RedisLike): Router {
     }
   );
 
+  router.get(
+    "/tasks/:id/evidence",
+    requireAuth,
+    requirePermission("task:read"),
+    async (req, res, next) => {
+      try {
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId }).lean();
+        if (!task) {
+          throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
+        }
+
+        const [events, prompts, changes, approvals, policy] = await Promise.all([
+          EventModel.find({ orgId: req.auth!.orgId, taskId: task._id }).sort({ seq: 1 }).lean(),
+          PromptModel.find({ orgId: req.auth!.orgId, taskId: task._id }).sort({ seq: 1 }).lean(),
+          FileChangeModel.find({ orgId: req.auth!.orgId, taskId: task._id }).lean(),
+          ApprovalModel.find({ orgId: req.auth!.orgId, taskId: task._id })
+            .sort({ createdAt: -1 })
+            .lean(),
+          resolvePolicy(req.auth!.orgId, String(task.projectId)),
+        ]);
+
+        const rolledBackPromptIds = new Set(
+          prompts.filter((p) => Boolean(p.rolledBackAt)).map((p) => String(p._id))
+        );
+
+        const plannedWriteScope = Array.from(
+          new Set(
+            (task.plan?.workPackages ?? []).flatMap((wp: { writeScope?: string[] }) =>
+              Array.isArray(wp.writeScope) ? wp.writeScope : []
+            )
+          )
+        );
+
+        const filesRead = events
+          .filter((e) => e.type === "file.read")
+          .map((e) => ({
+            seq: e.seq,
+            path: String((e.payload as Record<string, unknown>)?.path ?? ""),
+            at: e.at,
+          }));
+
+        const commands = events
+          .filter((e) => e.type === "cmd.exec")
+          .map((e) => {
+            const p = (e.payload ?? {}) as Record<string, unknown>;
+            return {
+              seq: e.seq,
+              command: String(p.command ?? p.cmd ?? ""),
+              exitCode: typeof p.exitCode === "number" ? p.exitCode : undefined,
+              at: e.at,
+            };
+          });
+
+        const verifications = events
+          .filter((e) => e.type === "verify.result")
+          .map((e) => {
+            const p = (e.payload ?? {}) as Record<string, unknown>;
+            const summaryObj = formatEventSummary(e.type as never, p);
+            return {
+              seq: e.seq,
+              passed: Boolean(p.passed),
+              attempt: typeof p.attempt === "number" ? p.attempt : undefined,
+              maxAttempts: typeof p.maxAttempts === "number" ? p.maxAttempts : undefined,
+              command: typeof p.command === "string" ? p.command : undefined,
+              exitCode: typeof p.exitCode === "number" ? p.exitCode : undefined,
+              summary: String(p.summary ?? summaryObj.text),
+              output: typeof p.output === "string" ? p.output : undefined,
+              at: e.at,
+            };
+          });
+
+        const routingDecisions = events
+          .filter((e) =>
+            ["model.selected", "model.switched", "model.fallback"].includes(e.type)
+          )
+          .map((e) => {
+            const p = (e.payload ?? {}) as Record<string, unknown>;
+            return {
+              id: String(e._id),
+              seq: e.seq,
+              type: e.type,
+              payload: p,
+              summary: formatEventSummary(e.type as never, p),
+              at: e.at,
+            };
+          });
+
+        const mappedChanges = changes.map((c) => ({
+          promptId: String(c.promptId),
+          path: c.path,
+          status: c.status,
+          add: c.add,
+          del: c.del,
+          rolledBack: rolledBackPromptIds.has(String(c.promptId)),
+        }));
+
+        res.json({
+          intent: {
+            title: task.title,
+            spec: task.spec ?? null,
+            plan: task.plan ?? null,
+            plannedWriteScope,
+            prompts: prompts.map((p) => ({
+              id: String(p._id),
+              seq: p.seq,
+              textMasked: p.textMasked,
+              modelRef: p.modelRef,
+              status: p.status,
+              rolledBackAt: p.rolledBackAt ?? null,
+            })),
+          },
+          actual: {
+            branch: task.branch ?? null,
+            baseCommit: task.baseCommit ?? null,
+            filesRead,
+            changes: mappedChanges,
+            totalAdd: mappedChanges.reduce((acc, c) => acc + c.add, 0),
+            totalDel: mappedChanges.reduce((acc, c) => acc + c.del, 0),
+            commands,
+          },
+          policy: {
+            version: policy.version,
+            allowedModels: policy.rules.allowedModels ?? [],
+            allowedTools: policy.rules.allowedTools ?? [],
+            writePathAllowlist: policy.rules.writePathAllowlist ?? [],
+            writePathDenylist: policy.rules.writePathDenylist ?? [],
+            requireApprovalFor: policy.rules.requireApprovalFor ?? [],
+            maxTokensPerPrompt: policy.rules.maxTokensPerPrompt ?? 0,
+            maxCostUsdPerTask: policy.rules.maxCostUsdPerTask ?? 0,
+            taskRoutingRules: policy.rules.taskRoutingRules ?? [],
+          },
+          verifications,
+          approvals: approvals.map((a) => ({
+            id: String(a._id),
+            action: a.action,
+            risk: a.risk,
+            scope: a.scope ?? "",
+            status: a.status,
+            decidedBy: a.decidedBy ? String(a.decidedBy) : null,
+            decidedVia: a.decidedVia ?? null,
+            reason: a.reason ?? null,
+            createdAt: a.createdAt,
+            updatedAt: a.updatedAt,
+          })),
+          routingDecisions,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   router.post(
     "/tasks/:id/cache",
     requireAuth,
@@ -728,6 +974,325 @@ export function createTasksRouter(redis: RedisLike): Router {
         prompt.status = "rolled_back";
         await prompt.save();
         res.json({ rolledBack: true, promptId: String(prompt._id) });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/tasks/:id/lease/heartbeat",
+    requireAuth,
+    requirePermission("task:run"),
+    async (req, res, next) => {
+      try {
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId });
+        if (!task) {
+          throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
+        }
+
+        const bodyFence =
+          typeof req.body?.fence === "number" && Number.isFinite(req.body.fence)
+            ? req.body.fence
+            : undefined;
+        const ttlSecRaw =
+          typeof req.body?.ttlSeconds === "number" && Number.isFinite(req.body.ttlSeconds)
+            ? req.body.ttlSeconds
+            : 45;
+        const ttlMs = Math.min(120, Math.max(15, ttlSecRaw)) * 1000;
+        const now = new Date();
+        const currentFence = task.runner?.fence ?? 0;
+        const leaseActive = Boolean(
+          task.runner?.leaseExpiresAt && task.runner.leaseExpiresAt.getTime() > now.getTime()
+        );
+
+        if (bodyFence !== undefined && bodyFence < currentFence) {
+          throw new AppError(
+            409,
+            ErrorCode.CONFLICT,
+            `Lease fenced out: runner fence ${bodyFence} is older than active fence ${currentFence}`,
+            { currentFence }
+          );
+        }
+
+        if (
+          leaseActive &&
+          bodyFence === undefined &&
+          task.runner?.deviceId &&
+          req.auth!.deviceId &&
+          String(task.runner.deviceId) !== String(req.auth!.deviceId)
+        ) {
+          throw new AppError(
+            409,
+            ErrorCode.CONFLICT,
+            "Task lease is currently held by another active runner",
+            { currentFence, leaseExpiresAt: task.runner.leaseExpiresAt }
+          );
+        }
+
+        const nextFence =
+          bodyFence !== undefined && bodyFence === currentFence && leaseActive
+            ? currentFence
+            : currentFence + 1;
+        const nextExpiresAt = new Date(now.getTime() + ttlMs);
+
+        task.runner = {
+          deviceId: (req.auth!.deviceId ?? task.runner?.deviceId) as typeof task.runner extends infer R
+            ? R extends { deviceId?: infer D }
+              ? D
+              : never
+            : never,
+          leaseExpiresAt: nextExpiresAt,
+          fence: nextFence,
+        };
+
+        if (task.status === "paused_offline") {
+          task.status = "running";
+        }
+        await task.save();
+
+        res.json({
+          taskId: String(task._id),
+          fence: nextFence,
+          leaseExpiresAt: nextExpiresAt.toISOString(),
+          status: task.status,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/tasks/:id/lease/release",
+    requireAuth,
+    requirePermission("task:run"),
+    async (req, res, next) => {
+      try {
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId });
+        if (!task) {
+          throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
+        }
+        const bodyFence =
+          typeof req.body?.fence === "number" && Number.isFinite(req.body.fence)
+            ? req.body.fence
+            : undefined;
+        const currentFence = task.runner?.fence ?? 0;
+
+        if (bodyFence !== undefined && currentFence > 0 && bodyFence < currentFence) {
+          throw new AppError(409, ErrorCode.CONFLICT, "Cannot release a fenced-out lease", {
+            currentFence,
+          });
+        }
+
+        if (task.runner) {
+          task.runner.leaseExpiresAt = undefined;
+        }
+        await task.save();
+        res.json({ released: true, taskId: String(task._id) });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Policy & approval-gated GitHub PR creation with task summary, test evidence & Evidence Explorer link
+  router.post(
+    "/tasks/:id/pr",
+    requireAuth,
+    requirePermission("task:run"),
+    async (req, res, next) => {
+      try {
+        const task = await TaskModel.findOne({ _id: req.params.id, orgId: req.auth!.orgId });
+        if (!task) {
+          throw new AppError(404, ErrorCode.NOT_FOUND, "Task not found");
+        }
+        if (task.pullRequest?.url) {
+          res.json({ pullRequest: task.pullRequest, alreadyExists: true });
+          return;
+        }
+
+        const project = await ProjectModel.findOne({
+          _id: task.projectId,
+          orgId: req.auth!.orgId,
+        }).lean();
+        const remoteId = String(req.body?.repo || project?.repo?.remoteId || "").trim();
+        const headBranch = String(req.body?.head || task.branch || "").trim();
+        const baseBranch = String(req.body?.base || "main").trim();
+
+        if (!headBranch) {
+          throw new AppError(
+            400,
+            ErrorCode.VALIDATION_ERROR,
+            "Task has no git branch recorded; run task in a git repository or pass head branch"
+          );
+        }
+
+        const { rules } = await resolvePolicy(req.auth!.orgId, String(task.projectId));
+        if (rules.requireApprovalFor.includes("git_push")) {
+          const approved = await ApprovalModel.findOne({
+            orgId: req.auth!.orgId,
+            taskId: task._id,
+            risk: "git_push",
+            status: "approved",
+          }).lean();
+
+          if (!approved) {
+            let pending = await ApprovalModel.findOne({
+              orgId: req.auth!.orgId,
+              taskId: task._id,
+              risk: "git_push",
+              status: "pending",
+            }).lean();
+            if (!pending) {
+              pending = await ApprovalModel.create({
+                orgId: req.auth!.orgId,
+                taskId: task._id,
+                action: `git_push: Push branch ${headBranch} & open GitHub PR`,
+                risk: "git_push",
+                scope: remoteId ? `${remoteId} (${headBranch} -> ${baseBranch})` : headBranch,
+                status: "pending",
+                expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+              });
+            }
+            res.status(202).json({
+              approvalRequired: true,
+              approvalId: String(pending._id),
+              status: "pending",
+              message: "git_push approval required before pushing branch or creating GitHub PR",
+            });
+            return;
+          }
+        }
+
+        const [verifyEvents, changes] = await Promise.all([
+          EventModel.find({
+            orgId: req.auth!.orgId,
+            taskId: task._id,
+            type: "verify.result",
+          })
+            .sort({ seq: -1 })
+            .limit(5)
+            .lean(),
+          FileChangeModel.find({ orgId: req.auth!.orgId, taskId: task._id }).lean(),
+        ]);
+
+        const env = getEnv();
+        const evidenceUrl = `${env.APP_URL}/tasks/${String(task._id)}`;
+        const latestVerify = verifyEvents[0]?.payload as
+          | { passed?: boolean; summary?: string; command?: string; exitCode?: number }
+          | undefined;
+        const uniqueFiles = Array.from(new Set(changes.map((c) => c.path)));
+
+        const prTitle = String(req.body?.title || task.title).slice(0, 120);
+        const prBody = [
+          `## Summary`,
+          task.plan?.summary || task.spec || task.title,
+          ``,
+          `## Verification Evidence`,
+          latestVerify
+            ? `- Status: **${latestVerify.passed ? "PASSED" : "FAILED"}** (${latestVerify.summary ?? ""})${latestVerify.command ? `\n- Command: \`${latestVerify.command}\` (exit ${latestVerify.exitCode ?? 0})` : ""}`
+            : `- No automated verification runs recorded.`,
+          ``,
+          `## Changed Files (${uniqueFiles.length})`,
+          uniqueFiles.length > 0
+            ? uniqueFiles.slice(0, 20).map((f) => `- \`${f}\``).join("\n")
+            : `- None recorded`,
+          ``,
+          `---`,
+          `[Open Trust & Evidence Explorer](${evidenceUrl})`,
+        ].join("\n");
+
+        const ghToken = String(req.body?.githubToken || env.GITHUB_TOKEN || "").trim();
+        if (!remoteId || !remoteId.includes("/") || !ghToken) {
+          res.status(400).json({
+            error: !ghToken
+              ? "GITHUB_TOKEN is not configured on the server"
+              : "Project repository remoteId (owner/repo) is not configured",
+            preview: { title: prTitle, body: prBody, head: headBranch, base: baseBranch, evidenceUrl },
+          });
+          return;
+        }
+
+        const ghRes = await fetch(`https://api.github.com/repos/${remoteId}/pulls`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${ghToken}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "InstantDev-ControlPlane",
+          },
+          body: JSON.stringify({
+            title: prTitle,
+            head: headBranch,
+            base: baseBranch,
+            body: prBody,
+          }),
+        });
+
+        const ghData = (await ghRes.json().catch(() => ({}))) as {
+          html_url?: string;
+          number?: number;
+          message?: string;
+        };
+        if (!ghRes.ok || !ghData.html_url) {
+          throw new AppError(
+            502,
+            ErrorCode.INTERNAL_ERROR,
+            `GitHub PR creation failed (${ghRes.status}): ${ghData.message ?? "Unknown error"}`
+          );
+        }
+
+        task.pullRequest = {
+          url: ghData.html_url,
+          number: ghData.number,
+          branch: headBranch,
+          baseBranch,
+          createdAt: new Date(),
+        };
+        task.lastSeq += 1;
+        const seq = task.lastSeq;
+        await task.save();
+
+        const lastEv = await EventModel.findOne({ orgId: req.auth!.orgId, taskId: task._id })
+          .sort({ seq: -1 })
+          .lean();
+        const at = new Date();
+        const payload = {
+          url: ghData.html_url,
+          number: ghData.number,
+          head: headBranch,
+          base: baseBranch,
+        };
+        const hash = computeEventHash(lastEv?.hash ?? "GENESIS", {
+          taskId: String(task._id),
+          seq,
+          type: "pr.created",
+          payload,
+          at: at.toISOString(),
+        });
+        await EventModel.create({
+          orgId: req.auth!.orgId,
+          taskId: task._id,
+          seq,
+          type: "pr.created",
+          actor: { kind: "user", id: req.auth!.userId },
+          payload,
+          prevHash: lastEv?.hash ?? "GENESIS",
+          hash,
+          idempotencyKey: crypto.randomUUID(),
+          at,
+        });
+
+        await recordAudit({
+          orgId: req.auth!.orgId,
+          actor: req.auth!.userId,
+          action: "task.pr_created",
+          resource: `task:${String(task._id)}`,
+          ...(req.ip ? { ip: req.ip } : {}),
+          outcome: "success",
+        });
+
+        res.status(201).json({ pullRequest: task.pullRequest });
       } catch (err) {
         next(err);
       }

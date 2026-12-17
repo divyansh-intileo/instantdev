@@ -18,6 +18,22 @@ export function AuthPage() {
   const [error, setError] = useState('')
   const code = search.get('code')
 
+  const oidcQ = useQuery({
+    queryKey: ['oidc-providers'],
+    queryFn: () => apiFetch<{ google: boolean; microsoft: boolean }>('/v1/auth/oidc/providers'),
+  })
+
+  const startOidc = (provider: 'google' | 'microsoft') => {
+    setError('')
+    if (oidcQ.data?.[provider]) {
+      window.location.href = `/v1/auth/oidc/${provider}/start`
+      return
+    }
+    setError(
+      `OIDC SSO (${provider}) is not configured on the server. Set OIDC_${provider.toUpperCase()}_CLIENT_ID & SECRET or sign in with email/password.`,
+    )
+  }
+
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setLoading(true)
@@ -106,8 +122,8 @@ export function AuthPage() {
             <button type="button" className={tab === 'signup' ? 'active' : ''} onClick={() => { setTab('signup'); setError(''); setMfa(false) }}>Create account</button>
           </div>
           <div className="sso-grid">
-            <button type="button" onClick={() => setError('OIDC SSO is not configured in local dev; use email/password.')}><span className="google-g">G</span> Google</button>
-            <button type="button" onClick={() => setError('OIDC SSO is not configured in local dev; use email/password.')}><span className="microsoft-m">⊞</span> Microsoft</button>
+            <button type="button" onClick={() => startOidc('google')}><span className="google-g">G</span> Google</button>
+            <button type="button" onClick={() => startOidc('microsoft')}><span className="microsoft-m">⊞</span> Microsoft</button>
           </div>
           <div className="divider"><span>or continue with email</span></div>
           {!mfa ? (
@@ -125,8 +141,8 @@ export function AuthPage() {
             </form>
           ) : (
             <form className="mfa-form" onSubmit={submitMfa}>
-              <span className="mfa-icon"><LockKeyhole size={22} /></span><h3>Two-factor authentication</h3><p>Enter the six-digit code from your authenticator app.</p>
-              <input autoFocus aria-label="TOTP code" inputMode="numeric" maxLength={6} placeholder="000000" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} />
+              <span className="mfa-icon"><LockKeyhole size={22} /></span><h3>Two-factor authentication</h3><p>Enter the six-digit code from your authenticator app or a recovery code.</p>
+              <input autoFocus aria-label="TOTP or recovery code" maxLength={12} placeholder="000000 or XXXX-XXXX" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} />
               {error && <p className="form-error">{error}</p>}
               <LoadingButton className="primary wide" loading={loading}>Verify and continue</LoadingButton>
               <button type="button" className="text-button" onClick={() => setMfa(false)}>Back to sign in</button>

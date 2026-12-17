@@ -280,13 +280,13 @@ function Team() {
 
   const meQ = useQuery({
     queryKey: ['me'],
-    queryFn: () => apiFetch<{ org: { id: string } }>('/v1/auth/me'),
+    queryFn: () => apiFetch<{ org: { id: string }; role: string }>('/v1/auth/me'),
   })
   const membersQ = useQuery({
     queryKey: ['memberships'],
     queryFn: () =>
       apiFetch<{
-        memberships: { id: string; email?: string; name?: string; role: string }[]
+        memberships: { id: string; userId?: string; email?: string; name?: string; role: string }[]
       }>('/v1/memberships'),
   })
 
@@ -309,6 +309,17 @@ function Team() {
         body: JSON.stringify({ role: nextRole }),
       }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['memberships'] }),
+  })
+
+  const resetMemberMfa = useMutation({
+    mutationFn: (userId: string) =>
+      apiFetch('/v1/auth/mfa/org-recovery', {
+        method: 'POST',
+        body: JSON.stringify({ userId }),
+      }),
+    onSuccess: () => {
+      setInviteMsg('Member MFA reset & lockout recovered (recorded in audit log).')
+    },
   })
 
   return (
@@ -361,6 +372,17 @@ function Team() {
                   </option>
                 ))}
               </select>
+              {m.userId && (meQ.data?.role === 'owner' || meQ.data?.role === 'admin') && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={resetMemberMfa.isPending}
+                  onClick={() => resetMemberMfa.mutate(m.userId!)}
+                  title="Org lockout recovery (N-006): reset member MFA"
+                >
+                  Reset MFA
+                </button>
+              )}
             </div>
           ))}
         </div>
@@ -575,13 +597,25 @@ function Routing() {
 }
 
 function Mfa() {
+  const qc = useQueryClient()
   const [setupData, setSetupData] = useState<{ secret: string; uri: string } | null>(null)
   const [code, setCode] = useState('')
+  const [disableCode, setDisableCode] = useState('')
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([])
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
 
+  const meQ = useQuery({
+    queryKey: ['me'],
+    queryFn: () =>
+      apiFetch<{ user?: { mfaEnabled?: boolean } }>('/v1/auth/me'),
+  })
+
+  const mfaEnabled = Boolean(meQ.data?.user?.mfaEnabled)
+
   const startSetup = async () => {
     setError('')
+    setStatus('')
     try {
       const res = await apiFetch<{ secret: string; uri: string }>('/v1/auth/mfa/setup', {
         method: 'POST',
@@ -595,13 +629,36 @@ function Mfa() {
   const enableMfa = async () => {
     setError('')
     try {
-      await apiFetch('/v1/auth/mfa/enable', {
-        method: 'POST',
-        body: JSON.stringify({ code: code.trim() }),
-      })
-      setStatus('TOTP two-factor authentication is now enabled.')
+      const res = await apiFetch<{ mfaEnabled: boolean; recoveryCodes?: string[] }>(
+        '/v1/auth/mfa/enable',
+        {
+          method: 'POST',
+          body: JSON.stringify({ code: code.trim() }),
+        },
+      )
+      setRecoveryCodes(res.recoveryCodes ?? [])
+      setSetupData(null)
+      setCode('')
+      setStatus('TOTP two-factor authentication is now enabled. Save your recovery codes below.')
+      void qc.invalidateQueries({ queryKey: ['me'] })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid TOTP code')
+    }
+  }
+
+  const disableMfa = async () => {
+    setError('')
+    try {
+      await apiFetch('/v1/auth/mfa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ code: disableCode.trim() }),
+      })
+      setDisableCode('')
+      setRecoveryCodes([])
+      setStatus('TOTP two-factor authentication has been disabled.')
+      void qc.invalidateQueries({ queryKey: ['me'] })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Valid TOTP or recovery code required')
     }
   }
 
@@ -612,34 +669,81 @@ function Mfa() {
           <h2>Multi-factor authentication</h2>
           <p>Require a time-based one-time password when signing in.</p>
         </div>
+        <span className={`badge ${mfaEnabled ? 'evidence-badge--ok' : ''}`}>
+          {mfaEnabled ? 'MFA Enabled' : 'MFA Disabled'}
+        </span>
       </div>
       <div className="mfa-setup">
         <div className="qr-placeholder">
           <KeyRound size={31} />
-          <span>{setupData ? `Secret: ${setupData.secret}` : 'Secret available after setup'}</span>
+          <span style={{ wordBreak: 'break-all', textAlign: 'center', padding: '0 8px' }}>
+            {setupData
+              ? `Secret: ${setupData.secret}`
+              : mfaEnabled
+                ? 'TOTP active on account'
+                : 'Secret available after setup'}
+          </span>
         </div>
         <div>
-          <h3>Protect your account with TOTP</h3>
-          <ol>
-            <li>Click Begin MFA setup</li>
-            <li>Add the generated secret/URI in your authenticator app</li>
-            <li>Enter the six-digit code to verify</li>
-          </ol>
-          {!setupData ? (
-            <button className="primary" onClick={() => void startSetup()}>
-              Begin MFA setup
-            </button>
+          <h3>{mfaEnabled ? 'Manage two-factor authentication' : 'Protect your account with TOTP'}</h3>
+          {!mfaEnabled ? (
+            <>
+              <ol>
+                <li>Click Begin MFA setup</li>
+                <li>Add the generated secret/URI in your authenticator app</li>
+                <li>Enter the six-digit code to verify and generate recovery codes</li>
+              </ol>
+              {!setupData ? (
+                <button className="primary" onClick={() => void startSetup()}>
+                  Begin MFA setup
+                </button>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <code style={{ fontSize: 10, wordBreak: 'break-all' }}>{setupData.uri}</code>
+                  <div className="invite-inline">
+                    <input
+                      placeholder="000000"
+                      maxLength={6}
+                      value={code}
+                      onChange={(e) => setCode(e.target.value)}
+                    />
+                    <button className="primary" onClick={() => void enableMfa()}>
+                      Enable MFA
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           ) : (
-            <div className="invite-inline">
-              <input
-                placeholder="000000"
-                maxLength={6}
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-              />
-              <button className="primary" onClick={() => void enableMfa()}>
-                Enable MFA
-              </button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <p className="muted-copy">
+                Your account is protected by TOTP MFA. If you lose your device, use a recovery code
+                or ask an org owner/admin to run Org Lockout Recovery in the Team tab.
+              </p>
+              <div className="invite-inline">
+                <input
+                  placeholder="TOTP or recovery code"
+                  maxLength={12}
+                  value={disableCode}
+                  onChange={(e) => setDisableCode(e.target.value)}
+                />
+                <button className="reject" onClick={() => void disableMfa()}>
+                  Disable MFA
+                </button>
+              </div>
+            </div>
+          )}
+
+          {recoveryCodes.length > 0 && (
+            <div className="evidence-item" style={{ marginTop: 12 }}>
+              <strong>One-time recovery codes (save now — shown once)</strong>
+              <div className="evidence-tags">
+                {recoveryCodes.map((rc) => (
+                  <code key={rc} className="evidence-pill">
+                    {rc}
+                  </code>
+                ))}
+              </div>
             </div>
           )}
           {status && <p style={{ marginTop: 8 }}>{status}</p>}

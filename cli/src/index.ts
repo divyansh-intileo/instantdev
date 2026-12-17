@@ -4,6 +4,7 @@ export * from "./core/auth.js";
 export * from "./core/cache.js";
 export * from "./core/connect.js";
 export * from "./core/context.js";
+export * from "./core/daemon.js";
 export * from "./core/edits.js";
 export * from "./core/git.js";
 export * from "./core/guardrails.js";
